@@ -1,0 +1,20 @@
+# 속보 봇 상시 실행 유닛. install.sh가 USER/DIR을 채워 /etc/systemd/system/ 에 설치한다.
+[Unit]
+Description=Sokbo bot (breaking news collector/sender)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__DIR__
+ExecStart=/usr/bin/python3 __DIR__/main.py --interval 90
+Restart=always
+RestartSec=30
+# 공유 서버이므로 자원을 제한하고 우선순위를 낮춘다
+Nice=10
+MemoryMax=200M
+CPUQuota=30%
+
+[Install]
+WantedBy=multi-user.target

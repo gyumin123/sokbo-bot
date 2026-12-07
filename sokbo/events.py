@@ -1,0 +1,104 @@
+"""같은 사건 묶기. 제목의 글자 2-gram 유사도와 숫자 일치로 판단한다 (지침 4장 1·2항)."""
+
+import json
+import re
+import sqlite3
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+
+_NON_WORD = re.compile(r"[^0-9A-Za-z가-힣%.]+")
+_NUMBER = re.compile(r"\d+(?:[.,]\d+)*")
+
+
+def bigrams(text: str) -> set[str]:
+    s = _NON_WORD.sub("", text)
+    return {s[i:i + 2] for i in range(len(s) - 1)} or {s}
+
+
+def similarity(a: str, b: str) -> float:
+    ga, gb = bigrams(a), bigrams(b)
+    if not ga or not gb:
+        return 0.0
+    score = len(ga & gb) / len(ga | gb)
+    na, nb = set(_NUMBER.findall(a)), set(_NUMBER.findall(b))
+    if na and nb and na.isdisjoint(nb):
+        score *= 0.5  # 숫자가 전혀 다르면 다른 사건일 가능성이 크다
+    return score
+
+
+def containment(a: str, b: str) -> float:
+    """짧은 쪽 제목이 긴 쪽에 얼마나 들어 있는지. 후속 보도는 내용이 늘어나므로 이것으로 비교한다."""
+    ga, gb = bigrams(a), bigrams(b)
+    if not ga or not gb:
+        return 0.0
+    return len(ga & gb) / min(len(ga), len(gb))
+
+
+@dataclass
+class Event:
+    id: int
+    first_title: str
+    first_source: str
+    first_link: str
+    first_published: datetime
+    sources: list[str] = field(default_factory=list)
+    sent_cores: list[str] = field(default_factory=list)  # 지금까지 보낸 내용(대표·후속·정정)
+    updated_at: datetime | None = None
+
+    def best_match(self, core: str) -> float:
+        return max((similarity(core, c) for c in self.sent_cores), default=0.0)
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    first_title TEXT, first_source TEXT, first_link TEXT, first_published TEXT,
+    sources TEXT, sent_cores TEXT, updated_at TEXT
+);
+"""
+
+
+class EventStore:
+    def __init__(self, db: sqlite3.Connection, threshold: float = 0.4, window_hours: float = 6):
+        self.db = db
+        self.db.executescript(SCHEMA)
+        self.threshold = threshold
+        self.window = timedelta(hours=window_hours)
+
+    def _row(self, r) -> Event:
+        return Event(id=r[0], first_title=r[1], first_source=r[2], first_link=r[3],
+                     first_published=datetime.fromisoformat(r[4]), sources=json.loads(r[5]),
+                     sent_cores=json.loads(r[6]), updated_at=datetime.fromisoformat(r[7]))
+
+    def recent(self, now: datetime) -> list[Event]:
+        cutoff = (now - self.window).isoformat()
+        rows = self.db.execute("SELECT * FROM events WHERE updated_at >= ?", (cutoff,)).fetchall()
+        return [self._row(r) for r in rows]
+
+    def find(self, core: str, now: datetime, followup: bool = False) -> tuple[Event | None, float]:
+        """같은 사건을 찾는다. 후속·정정 기사는 제목이 길어지므로 포함도(0.6 이상)로도 인정한다."""
+        best, score = None, 0.0
+        for ev in self.recent(now):
+            s = ev.best_match(core)
+            if followup:
+                s = max(s, max((containment(core, c) for c in ev.sent_cores), default=0.0) * self.threshold / 0.6)
+            if s > score:
+                best, score = ev, s
+        return (best, score) if score >= self.threshold else (None, score)
+
+    def create(self, core: str, source: str, link: str, published: datetime, now: datetime) -> Event:
+        cur = self.db.execute(
+            "INSERT INTO events (first_title, first_source, first_link, first_published, sources, sent_cores, updated_at)"
+            " VALUES (?,?,?,?,?,?,?)",
+            (core, source, link, published.isoformat(), json.dumps([source], ensure_ascii=False),
+             json.dumps([core], ensure_ascii=False), now.isoformat()),
+        )
+        self.db.commit()
+        return Event(cur.lastrowid, core, source, link, published, [source], [core], now)
+
+    def save(self, ev: Event, now: datetime) -> None:
+        ev.updated_at = now
+        self.db.execute("UPDATE events SET sources=?, sent_cores=?, updated_at=? WHERE id=?",
+                        (json.dumps(ev.sources, ensure_ascii=False),
+                         json.dumps(ev.sent_cores, ensure_ascii=False), now.isoformat(), ev.id))
+        self.db.commit()

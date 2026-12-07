@@ -1,0 +1,72 @@
+{
+  "_설명": "수집할 RSS 목록. priority는 프로젝트 지침의 출처 우선순위(1=통신사). 2026-12-07에 실제 응답을 확인한 주소만 남겼다. 뉴스1·YTN·MBC·JTBC는 RSS가 없거나 갱신이 멈춰 있어 네이버 뉴스 검색 API로 보충한다.",
+  "feeds": [
+    {
+      "source": "연합뉴스",
+      "priority": 1,
+      "url": "https://www.yna.co.kr/rss/news.xml",
+      "verified": true
+    },
+    {
+      "source": "뉴시스",
+      "priority": 1,
+      "url": "https://www.newsis.com/RSS/sokbo.xml",
+      "verified": true
+    },
+    {
+      "source": "연합뉴스TV",
+      "priority": 2,
+      "url": "https://www.yonhapnewstv.co.kr/browse/feed/",
+      "verified": true
+    },
+    {
+      "source": "SBS",
+      "priority": 2,
+      "url": "https://news.sbs.co.kr/news/SectionRssFeed.do?sectionId=01",
+      "verified": true,
+      "note": "정치 섹션만"
+    },
+    {
+      "source": "경향신문",
+      "priority": 3,
+      "url": "https://www.khan.co.kr/rss/rssdata/total_news.xml",
+      "verified": true
+    },
+    {
+      "source": "동아일보",
+      "priority": 3,
+      "url": "https://rss.donga.com/total.xml",
+      "verified": true
+    },
+    {
+      "source": "한국경제",
+      "priority": 4,
+      "url": "https://www.hankyung.com/feed/all-news",
+      "verified": true
+    },
+    {
+      "source": "매일경제",
+      "priority": 4,
+      "url": "https://www.mk.co.kr/rss/30000001/",
+      "verified": true
+    }
+  ],
+  "naver_queries": [
+    "속보",
+    "긴급",
+    "1보"
+  ],
+  "rules": {
+    "max_age_hours": 3,
+    "conditional_send": [
+      "전문"
+    ],
+    "same_event_threshold": 0.3,
+    "new_content_threshold": 0.8,
+    "event_window_hours": 6
+  },
+  "senders": [
+    "console",
+    "file"
+  ]
+}

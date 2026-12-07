@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+<title>테스트 아톰</title>
+<entry>
+<title>[1보] 한은, 기준금리 연 2.50%로 동결</title>
+<link href="https://www.example-news.kr/a/1"/>
+<published>2026-12-07T07:30:00Z</published>
+<summary>한국은행 금융통화위원회는 기준금리를 연 2.50%로 동결했다.</summary>
+</entry>
+</feed>

@@ -1,0 +1,118 @@
+"""새로 수집된 기사 → 발송할 메시지. 프로젝트 지침 3~5장 규칙을 적용한다.
+
+판단 순서
+1. 말머리 분류: 제외·말머리 없음 → 버림. 조건부 → 설정에서 허용한 말머리만 통과.
+2. 발행 시각이 max_age_hours(기본 3시간)보다 오래되면 버림. 시각이 없으면 수집 시각으로 본다.
+3. 같은 사건 찾기
+   - 처음 보는 사건: [속보] 새 메시지 (같은 주기에 들어온 다른 언론사는 "외 N곳"으로 합침)
+   - 이미 보낸 사건 + 정정 말머리: [정정] 메시지
+   - 이미 보낸 사건 + 후속 말머리(2보·종합·상보 등) + 새 내용: [후속] 메시지
+   - 처음 보는 사건인데 (종합)·상보·정정만 붙은 기사: 보내지 않음
+   - 그 밖에는 출처 수만 늘리고 보내지 않음
+"""
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+
+from .classify import CONDITIONAL, CORRECTION, FOLLOWUP, SEND, classify
+from .events import EventStore, similarity
+from .models import Article
+
+DEFAULT_RULES = {
+    "max_age_hours": 3,
+    # 조건부 말머리 중 발송할 것. 증시 속보 채널이면 "특징주", "공시", "마감시황"을 추가한다.
+    "conditional_send": ["전문"],  # 단독·특종은 중요도를 자동 판단할 수 없어 기본은 끔
+    "same_event_threshold": 0.3,   # 같은 사건으로 볼 제목 유사도 (실제 기사로 조정: 0.3)
+    "new_content_threshold": 0.8,  # 이미 보낸 내용과 이 이상 비슷하면 새 내용이 없다고 본다
+    "event_window_hours": 6,
+}
+
+
+@dataclass
+class Message:
+    kind: str            # breaking / followup / correction
+    label: str           # [속보] [긴급] [단독] [후속] [정정] ...
+    core: str
+    source: str
+    others: int
+    published: datetime
+    link: str
+    previous: str = ""   # 정정일 때 기존 내용
+    event_id: int = 0
+
+    def render(self) -> str:
+        src = self.source + (f" 외 {self.others}곳" if self.others else "")
+        lines = [f"{self.label} {self.core}"]
+        if self.kind == "correction" and self.previous:
+            lines.append(f"- 바뀐 내용: (기존) {self.previous} → (정정) {self.core}")
+        lines += [f"- 출처: {src}", f"- 시각: {self.published.strftime('%Y-%m-%d %H:%M')}", f"- 링크: {self.link}"]
+        return "\n".join(lines)
+
+
+def _label(tags: list[str], category: str) -> str:
+    if any(t.startswith("긴급") for t in tags):
+        return "[긴급]"
+    if category == CONDITIONAL:
+        return f"[{tags[0]}]"
+    return "[속보]"
+
+
+class Pipeline:
+    def __init__(self, events: EventStore, rules: dict | None = None):
+        self.rules = {**DEFAULT_RULES, **(rules or {})}
+        self.events = events
+        self.events.threshold = self.rules["same_event_threshold"]
+        self.events.window = timedelta(hours=self.rules["event_window_hours"])
+
+    def accept(self, a: Article, now: datetime):
+        c = classify(a.title)
+        if c.category == CONDITIONAL and not set(c.label_tags) & set(self.rules["conditional_send"]):
+            return None
+        if c.category not in (SEND, CONDITIONAL, CORRECTION, FOLLOWUP) or not c.core:
+            return None
+        published = a.published or a.collected_at
+        if now - published > timedelta(hours=self.rules["max_age_hours"]):
+            return None
+        return c, published
+
+    def process(self, articles: list[Article], now: datetime | None = None) -> list[Message]:
+        now = now or datetime.now().astimezone()
+        accepted = []
+        for a in articles:
+            r = self.accept(a, now)
+            if r:
+                accepted.append((a, *r))
+        # 먼저 나온 기사가 대표가 되도록 발행 시각, 출처 우선순위 순으로 처리
+        accepted.sort(key=lambda x: (x[2], x[0].priority))
+
+        messages: list[Message] = []
+        pending: dict[int, Message] = {}  # 이번 주기에 새로 만든 [속보] (외 N곳 집계용)
+        for a, c, published in accepted:
+            ev, _ = self.events.find(c.core, now, followup=c.is_followup or c.category in (CORRECTION, FOLLOWUP))
+            if ev is None:
+                if c.category in (CORRECTION, FOLLOWUP):
+                    continue  # 보낸 적 없는 사건의 정정·(종합)은 속보로 보내지 않는다
+                ev = self.events.create(c.core, a.source, a.link, published, now)
+                msg = Message("breaking", _label(c.tags, c.category), c.core, a.source, 0, published, a.link,
+                              event_id=ev.id)
+                pending[ev.id] = msg
+                messages.append(msg)
+                continue
+
+            if a.source not in ev.sources:
+                ev.sources.append(a.source)
+                if ev.id in pending:
+                    pending[ev.id].others = len(ev.sources) - 1
+
+            new_content = ev.best_match(c.core) < self.rules["new_content_threshold"]
+            if c.category == CORRECTION and new_content:
+                prev = max(ev.sent_cores, key=lambda s: similarity(s, c.core))
+                messages.append(Message("correction", "[정정]", c.core, a.source, 0, published, a.link,
+                                        previous=prev, event_id=ev.id))
+                ev.sent_cores.append(c.core)
+            elif c.is_followup and new_content and ev.id not in pending:
+                messages.append(Message("followup", "[후속]", c.core, a.source, 0, published, a.link,
+                                        event_id=ev.id))
+                ev.sent_cores.append(c.core)
+            self.events.save(ev, now)
+        return messages

@@ -1,0 +1,6 @@
+[Unit]
+Description=Sokbo bot auto update (git pull + test + restart)
+
+[Service]
+Type=oneshot
+ExecStart=__DIR__/deploy/auto-update.sh __USER__ __DIR__

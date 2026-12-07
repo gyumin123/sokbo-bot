@@ -1,0 +1,126 @@
+"""속보 판별 테스트. 제목은 2026-12-07 실제 RSS(연합뉴스·뉴시스)에서 본 형태를 바탕으로 했다."""
+
+import sqlite3
+import sys
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from sokbo.classify import CONDITIONAL, CORRECTION, EXCLUDE, FOLLOWUP, NONE, SEND, classify  # noqa: E402
+from sokbo.events import EventStore  # noqa: E402
+from sokbo.models import Article  # noqa: E402
+from sokbo.pipeline import Pipeline  # noqa: E402
+
+KST = timezone(timedelta(hours=9))
+NOW = datetime(2026, 12, 7, 17, 0, tzinfo=KST)
+
+
+def art(title, source="연합뉴스", minutes_ago=5, link=None, priority=1):
+    return Article(title=title, source=source, link=link or f"https://ex.kr/{abs(hash((title, source)))}",
+                   published=NOW - timedelta(minutes=minutes_ago), priority=priority)
+
+
+class ClassifyTest(unittest.TestCase):
+    def check(self, title, category, core=None):
+        c = classify(title)
+        self.assertEqual(c.category, category, title)
+        if core is not None:
+            self.assertEqual(c.core, core)
+
+    def test_send_tags(self):
+        self.check("[속보] 서울중앙지법 부장판사회의, 정족수 미달로 개의 대기", SEND,
+                   "서울중앙지법 부장판사회의, 정족수 미달로 개의 대기")
+        self.check("[속보]울산 이동경, 2년 연속 K리그1 MVP", SEND, "울산 이동경, 2년 연속 K리그1 MVP")
+        self.check("【 긴급 】 ○○ 발생", SEND)
+        self.check("<1보> ○○ 발표", SEND)
+        self.check("○○ 발표 [2보]", SEND)  # 제목 중간·끝에 있어도 인정
+
+    def test_followup_only(self):
+        self.check("새만금방조제 공사현장서 70대 작업자 바다에 빠져 숨져(종합)", FOLLOWUP)
+        self.check("[종합2보] ○○", FOLLOWUP)
+        self.check("[상보] ○○", FOLLOWUP)
+
+    def test_conditional_and_priority(self):
+        self.check("[단독] ○○", CONDITIONAL)
+        self.check("[특징주] 고려아연, 게르마늄 가격상승에 12%↑(종합)", CONDITIONAL)
+        self.check("[단독][속보] ○○", SEND)
+        self.check("[1보 정정] ○○", CORRECTION)
+        self.check("[바로잡습니다] ○○", CORRECTION)
+
+    def test_exclude_and_none(self):
+        self.check("[쇼츠] 감귤 터지고 창고 지붕 '송송'", EXCLUDE)
+        self.check("[영상] 주먹만 한 우박에 '와장창'", EXCLUDE)
+        self.check("[ 포토 ] ○○", EXCLUDE)
+        self.check("[표] 코스피 지수선물·옵션 시세표(7일)-3", NONE)
+        self.check("[양산소식]겨울철 화재 예방", NONE)
+
+    def test_non_tag_parens_kept(self):
+        c = classify("[속보] 코스피 0.3% 내린 5,200대 마감(7일)")
+        self.assertEqual(c.core, "코스피 0.3% 내린 5,200대 마감(7일)")  # 숫자·괄호 그대로
+
+
+class PipelineTest(unittest.TestCase):
+    def setUp(self):
+        self.p = Pipeline(EventStore(sqlite3.connect(":memory:")))
+
+    def test_breaking_format(self):
+        msgs = self.p.process([art("[속보] 서울중앙지법 부장판사회의 개의 대기", link="https://www.yna.co.kr/view/A1")], NOW)
+        self.assertEqual(len(msgs), 1)
+        self.assertEqual(msgs[0].render(),
+                         "[속보] 서울중앙지법 부장판사회의 개의 대기\n- 출처: 연합뉴스\n"
+                         "- 시각: 2026-12-07 16:55\n- 링크: https://www.yna.co.kr/view/A1")
+
+    def test_group_same_event_earliest_first(self):
+        msgs = self.p.process([
+            art("[속보] 서울중앙지법 부장판사회의, 정족수 미달로 개의 대기", "뉴시스", minutes_ago=3),
+            art("[속보] 서울중앙지법 부장판사회의 정족수 미달…개의 대기", "연합뉴스", minutes_ago=6),
+            art("[속보] 중앙지법 부장판사회의, 정족수 미달로 개의 못해", "뉴스1", minutes_ago=4),
+        ], NOW)
+        self.assertEqual(len(msgs), 1)
+        self.assertEqual(msgs[0].source, "연합뉴스")  # 가장 먼저 나온 기사가 대표
+        self.assertIn("- 출처: 연합뉴스 외 2곳", msgs[0].render())
+
+    def test_different_events_not_grouped(self):
+        msgs = self.p.process([
+            art("[속보] 서울중앙지법 부장판사회의 개의 대기"),
+            art("[속보] 울산 이동경, 2년 연속 K리그1 MVP", "뉴시스"),
+        ], NOW)
+        self.assertEqual(len(msgs), 2)
+
+    def test_old_article_dropped(self):
+        self.assertEqual(self.p.process([art("[속보] ○○ 발표", minutes_ago=200)], NOW), [])
+
+    def test_conditional(self):
+        self.assertEqual(self.p.process([art("[단독] 검찰, ○○ 압수수색")], NOW), [])  # 기본은 끔
+        self.assertEqual(self.p.process([art("[특징주] 고려아연 12%↑")], NOW), [])
+        p = Pipeline(EventStore(sqlite3.connect(":memory:")), {"conditional_send": ["특징주"]})
+        self.assertEqual(p.process([art("[특징주] 고려아연 12%↑")], NOW)[0].label, "[특징주]")
+
+    def test_standalone_jonghap_not_sent(self):
+        self.assertEqual(self.p.process([art("새만금방조제 공사현장서 70대 작업자 숨져(종합)")], NOW), [])
+
+    def test_followup_and_correction(self):
+        self.p.process([art("[속보] 경기 ○○공장 화재…3명 사망", minutes_ago=30)], NOW)
+        later = NOW + timedelta(minutes=20)
+        # 같은 내용의 다른 언론사 기사 → 보내지 않음
+        self.assertEqual(self.p.process([art("[속보] 경기 ○○공장 화재로 3명 사망", "뉴시스", minutes_ago=0)], later), [])
+        # 새 내용이 있는 2보 → [후속]
+        msgs = self.p.process([art("[2보] 경기 ○○공장 화재 사망 3명·부상 12명…대응 2단계 발령", minutes_ago=0)], later)
+        self.assertEqual([m.label for m in msgs], ["[후속]"])
+        # 정정 → [정정] + 바뀐 내용
+        msgs = self.p.process([art("[1보 정정] 경기 ○○공장 화재…2명 사망", minutes_ago=0)], later)
+        self.assertEqual(msgs[0].label, "[정정]")
+        self.assertIn("(기존) 경기 ○○공장 화재…3명 사망 → (정정) 경기 ○○공장 화재…2명 사망", msgs[0].render())
+
+    def test_correction_of_unsent_is_ignored(self):
+        self.assertEqual(self.p.process([art("[정정] 전혀 다른 기사 제목")], NOW), [])
+
+    def test_portal_never_source(self):
+        msgs = self.p.process([art("[속보] ○○ 발표", "뉴스1")], NOW)
+        self.assertNotIn("네이버", msgs[0].render())
+
+
+if __name__ == "__main__":
+    unittest.main()
