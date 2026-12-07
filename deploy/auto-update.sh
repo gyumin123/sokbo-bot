@@ -4,7 +4,8 @@
 # 이 스크립트는 sokbo-bot 폴더와 sokbo-bot 서비스만 건드린다.
 set -u
 USER_NAME="$1"; DIR="$2"
-as_user() { runuser -u "$USER_NAME" -- "$@"; }
+USER_HOME="$(getent passwd "$USER_NAME" | cut -d: -f6)"
+as_user() { runuser -u "$USER_NAME" -- env HOME="$USER_HOME" "$@"; }
 cd "$DIR" || exit 1
 
 as_user git fetch -q origin main || { echo "fetch 실패"; exit 0; }
