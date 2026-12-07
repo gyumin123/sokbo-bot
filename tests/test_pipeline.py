@@ -137,6 +137,19 @@ class SenderTest(unittest.TestCase):
         self.assertEqual(p["chat_id"], "123")
         self.assertTrue(p["text"].startswith("[속보] ○○ 발표\n- 출처: 연합뉴스 외 1곳"))
 
+    def test_outbox_rotation(self):
+        import tempfile
+        from sokbo.senders import FileSender
+        from sokbo.pipeline import Message
+        d = Path(tempfile.mkdtemp())
+        f = FileSender(d / "outbox.log", max_bytes=300)
+        msg = Message("breaking", "[속보]", "○○ 발표", "연합뉴스", 0, NOW, "https://ex.kr/1")
+        for _ in range(10):
+            f.send(msg)
+        self.assertTrue((d / "outbox.log.1").exists())
+        self.assertLess((d / "outbox.log").stat().st_size, 600)
+        self.assertEqual(sorted(p.name for p in d.iterdir()), ["outbox.log", "outbox.log.1"])
+
     def test_telegram_skipped_without_keys(self):
         import os
         from sokbo.senders import build_senders

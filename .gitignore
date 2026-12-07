@@ -3,3 +3,4 @@
 outbox.log
 __pycache__/
 *.pyc
+outbox.log.1

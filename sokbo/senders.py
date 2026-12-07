@@ -18,12 +18,16 @@ class ConsoleSender:
 
 
 class FileSender:
-    """발송 기록(outbox.log). 실제 발송 채널과 함께 써서 무엇을 보냈는지 남긴다."""
+    """발송 기록(outbox.log). 실제 발송 채널과 함께 써서 무엇을 보냈는지 남긴다.
+    파일이 max_bytes(기본 1MB)를 넘으면 outbox.log.1 로 바꾸고 새로 시작한다 (최대 2MB만 차지)."""
 
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, max_bytes: int = 1_000_000):
         self.path = Path(path)
+        self.max_bytes = max_bytes
 
     def send(self, msg: Message) -> None:
+        if self.path.exists() and self.path.stat().st_size >= self.max_bytes:
+            self.path.replace(self.path.with_name(self.path.name + ".1"))
         with self.path.open("a", encoding="utf-8") as f:
             f.write(f"=== {datetime.now().astimezone():%Y-%m-%d %H:%M:%S} ({msg.kind})\n{msg.render()}\n\n")
 
