@@ -23,6 +23,7 @@ sys.path.insert(0, str(ROOT))
 from sokbo.collector import collect_new, load_config  # noqa: E402
 from sokbo.env import load_env  # noqa: E402
 from sokbo.events import EventStore  # noqa: E402
+from sokbo.llm import LLMClient  # noqa: E402
 from sokbo.pipeline import Pipeline  # noqa: E402
 from sokbo.senders import build_senders, send_all  # noqa: E402
 from sokbo.store import Store  # noqa: E402
@@ -61,7 +62,10 @@ def main() -> None:
     load_env(ROOT / ".env")
     config = load_config(ROOT / "feeds.json")
     store = Store(args.db)
-    pipeline = Pipeline(EventStore(store.db), config.get("rules"))
+    llm = LLMClient.from_env()
+    if llm:
+        logging.info("LLM 보조 판단 켜짐 (모델: %s, 하루 최대 %d회)", llm.model, llm.daily_limit)
+    pipeline = Pipeline(EventStore(store.db, llm=llm), config.get("rules"))
     senders = build_senders(["console"] if args.check else config.get("senders", ["console", "file"]), ROOT)
 
     if args.once:

@@ -127,6 +127,57 @@ class PipelineTest(unittest.TestCase):
         self.assertNotIn("네이버", msgs[0].render())
 
 
+class FakeLLM:
+    def __init__(self, answer):
+        self.answer, self.calls = answer, 0
+
+    def same_event(self, a, b):
+        self.calls += 1
+        return self.answer
+
+
+class LLMAssistTest(unittest.TestCase):
+    A = "서울중앙지법 부장판사회의, 정족수 미달로 개의 대기"
+    B = "중앙지법 판사들 탄핵 대응 회의 돌입"  # 규칙 점수는 애매한 구간
+
+    def run_pair(self, llm):
+        p = Pipeline(EventStore(sqlite3.connect(":memory:"), llm=llm))
+        p.process([art("[속보] " + self.A, minutes_ago=10)], NOW)
+        return p.process([art("[속보] " + self.B, "뉴시스", minutes_ago=0)], NOW + timedelta(minutes=5))
+
+    def test_llm_says_same(self):
+        llm = FakeLLM(True)
+        self.assertEqual(self.run_pair(llm), [])  # 같은 사건으로 묶여 안 나감
+        self.assertEqual(llm.calls, 1)
+
+    def test_llm_says_different(self):
+        self.assertEqual(len(self.run_pair(FakeLLM(False))), 1)
+
+    def test_llm_failure_falls_back(self):
+        self.assertEqual(len(self.run_pair(FakeLLM(None))), 1)  # 실패하면 규칙대로
+
+    def test_llm_not_called_for_clear_cases(self):
+        llm = FakeLLM(True)
+        p = Pipeline(EventStore(sqlite3.connect(":memory:"), llm=llm))
+        p.process([art("[속보] 경기 공장 화재…3명 사망")], NOW)
+        p.process([art("[속보] 울산 이동경, 2년 연속 K리그1 MVP", "뉴시스")], NOW)
+        self.assertEqual(llm.calls, 0)  # 전혀 다른 제목은 묻지 않음
+
+    def test_client_parses_and_limits(self):
+        from sokbo.llm import LLMClient
+        c = LLMClient("https://x/v1", "k", "m", daily_limit=1)
+        c._post = lambda body: {"choices": [{"message": {"content": '답: {"same": true}'}}]}
+        self.assertTrue(c.same_event("a", "b"))
+        self.assertIsNone(c.same_event("a", "b"))  # 하루 한도 초과 → None
+
+    def test_client_from_env_off_without_keys(self):
+        import os
+        from sokbo.llm import LLMClient
+        for k in ("LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL"):
+            os.environ.pop(k, None)
+        self.assertIsNone(LLMClient.from_env())
+
+
 class SenderTest(unittest.TestCase):
     def test_telegram_payload(self):
         from sokbo.senders import TelegramSender

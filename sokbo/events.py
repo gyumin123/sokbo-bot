@@ -59,8 +59,12 @@ CREATE TABLE IF NOT EXISTS events (
 
 
 class EventStore:
-    def __init__(self, db: sqlite3.Connection, threshold: float = 0.4, window_hours: float = 6):
+    def __init__(self, db: sqlite3.Connection, threshold: float = 0.4, window_hours: float = 6,
+                 llm=None, llm_low: float = 0.15, llm_candidates: int = 2):
         self.db = db
+        self.llm = llm            # 선택: LLMClient. 애매한 구간에서만 묻는다
+        self.llm_low = llm_low    # 이 점수 이상 ~ threshold 미만이 "애매한 구간"
+        self.llm_candidates = llm_candidates
         self.db.executescript(SCHEMA)
         self.threshold = threshold
         self.window = timedelta(hours=window_hours)
@@ -77,14 +81,21 @@ class EventStore:
 
     def find(self, core: str, now: datetime, followup: bool = False) -> tuple[Event | None, float]:
         """같은 사건을 찾는다. 후속·정정 기사는 제목이 길어지므로 포함도(0.6 이상)로도 인정한다."""
-        best, score = None, 0.0
+        scored = []
         for ev in self.recent(now):
             s = ev.best_match(core)
             if followup:
                 s = max(s, max((containment(core, c) for c in ev.sent_cores), default=0.0) * self.threshold / 0.6)
-            if s > score:
-                best, score = ev, s
-        return (best, score) if score >= self.threshold else (None, score)
+            scored.append((s, ev))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        if scored and scored[0][0] >= self.threshold:
+            return scored[0][1], scored[0][0]
+        # 규칙으로는 애매한 후보만 LLM에게 묻는다 (상위 몇 개만, 크레딧 절약)
+        if self.llm is not None:
+            for s, ev in [x for x in scored if x[0] >= self.llm_low][: self.llm_candidates]:
+                if self.llm.same_event(core, ev.sent_cores[0]) is True:
+                    return ev, s
+        return None, (scored[0][0] if scored else 0.0)
 
     def create(self, core: str, source: str, link: str, published: datetime, now: datetime) -> Event:
         cur = self.db.execute(
