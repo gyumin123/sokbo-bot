@@ -1,7 +1,7 @@
 """선택 기능: OpenAI 호환 API(BAZE API Gateway, Gemini 등)로 애매한 판단을 보강한다.
 
 .env 설정 (없으면 이 기능은 꺼지고 기존 규칙만 쓴다)
-  LLM_BASE_URL=https://.../v1      (POST {LLM_BASE_URL}/chat/completions 로 호출)
+  LLM_BASE_URL=https://api.baze.co/v1/gateway   (BAZE 예시. POST {LLM_BASE_URL}/chat/completions/ 로 호출)
   LLM_API_KEY=...
   LLM_MODEL=작고-싼-모델-ID
   LLM_DAILY_LIMIT=300               (하루 최대 호출 수, 크레딧 보호)
@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import time
+import urllib.error
 import urllib.request
 from datetime import date
 
@@ -29,6 +30,8 @@ SAME_EVENT_PROMPT = (
 class LLMClient:
     def __init__(self, base_url: str, api_key: str, model: str, daily_limit: int = 300, timeout: float = 15.0):
         self.url = base_url.rstrip("/") + "/chat/completions"
+        if "baze.co" in base_url:
+            self.url += "/"  # BAZE 문서의 경로는 끝에 / 가 붙는다
         self.api_key, self.model = api_key, model
         self.daily_limit, self.timeout = daily_limit, timeout
         self._day, self._count = date.today(), 0
@@ -49,8 +52,18 @@ class LLMClient:
     def _post(self, body: dict) -> dict:
         req = urllib.request.Request(self.url, data=json.dumps(body).encode(), headers={
             "Content-Type": "application/json", "Authorization": f"Bearer {self.api_key}"})
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-            return json.load(resp)
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                return json.load(resp)
+        except urllib.error.HTTPError as e:
+            # 끝 / 유무가 다른 서버를 위해 한 번만 바꿔서 다시 시도하고, 성공하면 그 주소를 계속 쓴다
+            if e.code in (301, 307, 308, 404, 405):
+                alt = self.url[:-1] if self.url.endswith("/") else self.url + "/"
+                req2 = urllib.request.Request(alt, data=req.data, headers=dict(req.header_items()))
+                with urllib.request.urlopen(req2, timeout=self.timeout) as resp:
+                    self.url = alt
+                    return json.load(resp)
+            raise
 
     def chat(self, system: str, user: str) -> str | None:
         if not self._allowed():
