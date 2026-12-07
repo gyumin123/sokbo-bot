@@ -7,6 +7,7 @@
   python3 main.py            # 90초마다 계속 수집
   python3 main.py --once     # 한 번만 수집하고, 최근 3시간 기사 중 보낼 속보를 출력하고 종료
   python3 main.py --once --raw   # 판별 없이 새로 수집된 기사 전체를 출력
+  python3 main.py --check        # 점검용: 최근 3시간 속보를 화면에만 출력 (운영 중인 봇·DB·outbox.log에 영향 없음)
 """
 
 import argparse
@@ -48,7 +49,12 @@ def main() -> None:
     p.add_argument("--db", default=str(ROOT / "sokbo.db"))
     p.add_argument("--verbose", action="store_true")
     p.add_argument("--raw", action="store_true", help="판별 없이 수집 기사 전체 출력 (--once와 함께)")
+    p.add_argument("--check", action="store_true", help="점검용: 임시 DB로 한 번 돌려 화면에만 출력")
     args = p.parse_args()
+    if args.check:
+        import tempfile
+        args.once = True
+        args.db = str(Path(tempfile.mkdtemp()) / "check.db")
 
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
@@ -56,7 +62,7 @@ def main() -> None:
     config = load_config(ROOT / "feeds.json")
     store = Store(args.db)
     pipeline = Pipeline(EventStore(store.db), config.get("rules"))
-    senders = build_senders(config.get("senders", ["console", "file"]), ROOT)
+    senders = build_senders(["console"] if args.check else config.get("senders", ["console", "file"]), ROOT)
 
     if args.once:
         n, m = run_once(config, store, pipeline, senders, raw=args.raw)
