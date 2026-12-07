@@ -38,6 +38,20 @@ nano .env   # Client ID, Client Secret 입력
 
 키가 없으면 네이버 수집은 건너뜁니다. 네이버로 받은 기사도 출처는 원문 링크의 언론사로 표기하고, 언론사를 알 수 없는 기사는 버립니다.
 
+## YTN·KBS·MBC
+
+세 방송사는 자체 RSS가 없어(2026-12-07 확인) 구글 뉴스 RSS 검색으로 해당 언론사의 "속보" 기사만 받습니다.
+출처는 각 언론사로 표기하고, 링크는 구글 뉴스를 거쳐 원문으로 연결됩니다.
+
+## 텔레그램 임시 알림 (카카오 승인 전)
+
+1. 텔레그램에서 @BotFather 에게 `/newbot` → 봇 이름 정하고 토큰 받기
+2. `.env`에 `TELEGRAM_BOT_TOKEN=토큰` 추가
+3. 만든 봇에게 아무 메시지나 보내고 `python3 telegram_setup.py` → 나온 `TELEGRAM_CHAT_ID=...` 줄을 `.env`에 추가
+4. `python3 telegram_setup.py --test` 로 시험 발송 확인 후 `sudo systemctl restart sokbo-bot`
+
+키가 없으면 텔레그램 발송은 자동으로 건너뜁니다.
+
 ## 계속 실행하기
 
 ```bash

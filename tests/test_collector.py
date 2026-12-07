@@ -28,6 +28,13 @@ class RssTest(unittest.TestCase):
         self.assertEqual(items[0].published.strftime("%H:%M"), "16:30")  # 07:30Z → 16:30 KST
         self.assertIn("2.50%", items[0].title)  # 숫자는 그대로
 
+    def test_google_news_aggregator(self):
+        items = rss.parse_feed((SAMPLES / "googlenews.xml").read_bytes(), "구글뉴스", 2, aggregator=True)
+        self.assertEqual(len(items), 1)  # 목록에 없는 매체는 버림
+        self.assertEqual(items[0].source, "YTN")  # 출처는 구글이 아니라 언론사
+        self.assertEqual(items[0].title, "[속보] 시험 기사 제목")  # " - YTN" 꼬리 제거
+        self.assertEqual(items[0].published.strftime("%H:%M"), "16:41")
+
     def test_parse_date_variants(self):
         self.assertEqual(rss.parse_date("2026-12-07 16:30:00").strftime("%H:%M"), "16:30")
         self.assertIsNone(rss.parse_date("잘못된 날짜"))

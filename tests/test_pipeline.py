@@ -127,5 +127,22 @@ class PipelineTest(unittest.TestCase):
         self.assertNotIn("네이버", msgs[0].render())
 
 
+class SenderTest(unittest.TestCase):
+    def test_telegram_payload(self):
+        from sokbo.senders import TelegramSender
+        from sokbo.pipeline import Message
+        t = TelegramSender(token="x", chat_id="123")
+        msg = Message("breaking", "[속보]", "○○ 발표", "연합뉴스", 1, NOW, "https://ex.kr/1")
+        p = t.payload(msg)
+        self.assertEqual(p["chat_id"], "123")
+        self.assertTrue(p["text"].startswith("[속보] ○○ 발표\n- 출처: 연합뉴스 외 1곳"))
+
+    def test_telegram_skipped_without_keys(self):
+        import os
+        from sokbo.senders import build_senders
+        os.environ.pop("TELEGRAM_BOT_TOKEN", None)
+        self.assertEqual(build_senders(["telegram"], Path(".")), [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -64,7 +64,11 @@ def _child_text(el: ET.Element, *names: str) -> str | None:
     return None
 
 
-def parse_feed(data: bytes, source: str, priority: int = 9) -> list[Article]:
+def parse_feed(data: bytes, source: str, priority: int = 9, aggregator: bool = False) -> list[Article]:
+    """aggregator=True(구글 뉴스 등 모음 피드)면 항목마다 <source url>로 언론사를 찾고,
+    지침 목록에 없는 언론사는 버린다. 제목 끝의 " - 언론사" 꼬리도 뗀다."""
+    from .naver import source_from_link  # 순환 import 방지
+
     root = ET.fromstring(data)
     items = [el for el in root.iter() if _local(el.tag) in ("item", "entry")]
     articles = []
@@ -75,12 +79,22 @@ def parse_feed(data: bytes, source: str, priority: int = 9) -> list[Article]:
             continue
         published = parse_date(_child_text(item, "pubDate", "published", "updated", "date"))
         summary = clean_text(_child_text(item, "description", "summary", "content"))
+        item_source, item_priority = source, priority
+        if aggregator:
+            src_el = next((c for c in item if _local(c.tag) == "source"), None)
+            found = source_from_link(src_el.get("url", "")) if src_el is not None else None
+            if not found:
+                continue
+            item_source, item_priority = found
+            title = re.sub(r"\s+-\s+[^-]{1,20}$", "", title).strip()
+            summary = ""  # 구글 뉴스 설명은 링크 HTML뿐이라 쓰지 않는다
         articles.append(
-            Article(title=title, source=source, link=link, published=published,
-                    summary=summary[:300], priority=priority, via="rss")
+            Article(title=title, source=item_source, link=link, published=published,
+                    summary=summary[:300], priority=item_priority, via="rss")
         )
     return articles
 
 
 def collect_feed(feed: dict, timeout: float = 10.0) -> list[Article]:
-    return parse_feed(fetch(feed["url"], timeout), feed["source"], feed.get("priority", 9))
+    return parse_feed(fetch(feed["url"], timeout), feed["source"], feed.get("priority", 9),
+                      aggregator=feed.get("aggregator", False))

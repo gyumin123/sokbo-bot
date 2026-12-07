@@ -1,6 +1,9 @@
 """발송 채널. 지금은 화면 출력과 파일 기록만 있고, 카카오톡은 제휴 승인 후 4단계에서 채운다."""
 
+import json
 import logging
+import os
+import urllib.request
 from datetime import datetime
 from pathlib import Path
 
@@ -25,6 +28,29 @@ class FileSender:
             f.write(f"=== {datetime.now().astimezone():%Y-%m-%d %H:%M:%S} ({msg.kind})\n{msg.render()}\n\n")
 
 
+class TelegramSender:
+    """카카오 승인 전 임시 알림. 환경변수 TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID 가 필요하다."""
+
+    API = "https://api.telegram.org/bot{token}/sendMessage"
+
+    def __init__(self, token: str | None = None, chat_id: str | None = None):
+        self.token = token or os.environ.get("TELEGRAM_BOT_TOKEN", "")
+        self.chat_id = chat_id or os.environ.get("TELEGRAM_CHAT_ID", "")
+        if not self.token or not self.chat_id:
+            raise ValueError("TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID 를 .env에 넣어 주세요")
+
+    def payload(self, msg: Message) -> dict:
+        return {"chat_id": self.chat_id, "text": msg.render(), "disable_web_page_preview": True}
+
+    def send(self, msg: Message) -> None:
+        data = json.dumps(self.payload(msg)).encode()
+        req = urllib.request.Request(self.API.format(token=self.token), data=data,
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            if json.load(resp).get("ok") is not True:
+                raise RuntimeError("텔레그램 전송 실패")
+
+
 class KakaoBotSender:
     """카카오톡 봇 API 메시지 전송. 제휴 승인 후 토큰과 채팅방 정보를 받아 구현한다."""
 
@@ -39,6 +65,11 @@ def build_senders(names: list[str], root: Path) -> list:
             senders.append(ConsoleSender())
         elif name == "file":
             senders.append(FileSender(root / "outbox.log"))
+        elif name == "telegram":
+            if os.environ.get("TELEGRAM_BOT_TOKEN") and os.environ.get("TELEGRAM_CHAT_ID"):
+                senders.append(TelegramSender())
+            else:
+                log.warning("텔레그램 키가 없어 텔레그램 발송은 건너뜁니다")
         elif name == "kakao":
             senders.append(KakaoBotSender())
         else:

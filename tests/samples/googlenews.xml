@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>속보 - Google 뉴스</title>
+<item><title>[속보] 시험 기사 제목 - YTN</title><link>https://news.google.com/rss/articles/AAA</link>
+<pubDate>Mon, 07 Dec 2026 07:41:00 GMT</pubDate><description>&lt;a href="x"&gt;x&lt;/a&gt;</description>
+<source url="https://www.ytn.co.kr">YTN</source></item>
+<item><title>[속보] 모르는 매체 기사 - 어딘가</title><link>https://news.google.com/rss/articles/BBB</link>
+<pubDate>Mon, 07 Dec 2026 07:42:00 GMT</pubDate><source url="https://unknown.example">어딘가</source></item>
+</channel></rss>

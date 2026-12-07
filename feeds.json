@@ -49,6 +49,14 @@
       "priority": 4,
       "url": "https://www.mk.co.kr/rss/30000001/",
       "verified": true
+    },
+    {
+      "source": "구글뉴스(YTN·KBS·MBC)",
+      "priority": 2,
+      "aggregator": true,
+      "verified": true,
+      "note": "YTN·KBS·MBC는 자체 RSS가 없어(2026-12-07 확인) 구글 뉴스 RSS로 해당 언론사 속보만 받는다. 출처는 각 언론사로 표기.",
+      "url": "https://news.google.com/rss/search?q=%EC%86%8D%EB%B3%B4+(site:ytn.co.kr+OR+site:kbs.co.kr+OR+site:imbc.com)+when:1d&hl=ko&gl=KR&ceid=KR:ko"
     }
   ],
   "naver_queries": [
@@ -67,6 +75,7 @@
   },
   "senders": [
     "console",
-    "file"
+    "file",
+    "telegram"
   ]
 }
