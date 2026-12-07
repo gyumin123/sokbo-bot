@@ -102,3 +102,8 @@ class EventStore:
                         (json.dumps(ev.sources, ensure_ascii=False),
                          json.dumps(ev.sent_cores, ensure_ascii=False), now.isoformat(), ev.id))
         self.db.commit()
+
+    def prune(self, now: datetime, days: int = 7) -> None:
+        """오래된 사건 기록을 지워 DB가 계속 커지지 않게 한다."""
+        self.db.execute("DELETE FROM events WHERE updated_at < ?", ((now - timedelta(days=days)).isoformat(),))
+        self.db.commit()

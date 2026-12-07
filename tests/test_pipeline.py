@@ -117,6 +117,11 @@ class PipelineTest(unittest.TestCase):
     def test_correction_of_unsent_is_ignored(self):
         self.assertEqual(self.p.process([art("[정정] 전혀 다른 기사 제목")], NOW), [])
 
+    def test_events_prune(self):
+        self.p.process([art("[속보] ○○ 발표")], NOW)
+        self.p.events.prune(NOW + timedelta(days=8))
+        self.assertEqual(self.p.events.recent(NOW + timedelta(days=8)), [])
+
     def test_portal_never_source(self):
         msgs = self.p.process([art("[속보] ○○ 발표", "뉴스1")], NOW)
         self.assertNotIn("네이버", msgs[0].render())

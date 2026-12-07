@@ -13,6 +13,7 @@ import argparse
 import logging
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -72,6 +73,7 @@ def main() -> None:
             if n:
                 logging.info("새 기사 %d건, 발송 %d건", n, m)
             store.prune()
+            pipeline.events.prune(datetime.now().astimezone())
         except Exception:
             logging.exception("수집 루프 오류 (다음 주기에 재시도)")
 
