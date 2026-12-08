@@ -1,0 +1,233 @@
+"""카카오톡 봇 API (그룹채팅방에 봇이 먼저 메시지 보내기 + 멘션에 답하기).
+
+문서: https://developers.kakao.com/docs/ko/bot/rest-api , https://developers.kakao.com/docs/ko/bot/gateway (2026-12-08 확인)
+- 메시지 전송 API: POST /v1/bot/send_message (botGroupKey + SkillResponse), 하루 1,000건
+- 메시지 콜백 API: POST /v1/bot/callback (사용자 멘션 등에 5분 안에 답장)
+- 게이트웨이: wss://bot-gateway.kakao.com/gateway 로 채팅방 이벤트(멘션·입장)를 받는다
+
+심사 가이드에 맞춰 말풍선은 짧게, URL은 본문에 쓰지 않고 '기사 보기' 버튼으로 연결한다.
+"""
+
+import json
+import logging
+import os
+import threading
+import time
+import urllib.error
+import urllib.request
+from collections import deque
+
+from .pipeline import Message
+
+log = logging.getLogger("sokbo.kakao")
+
+API = "https://kapi.kakao.com"
+GATEWAY = "wss://bot-gateway.kakao.com/gateway"
+TITLE_MAX = 50      # TextCard title 최대 50자
+CARD_MAX = 400      # TextCard title+description 최대 400자
+
+HELP_TEXT = ("국내 언론사의 [속보]를 골라 이 방에 바로 알려 드려요.\n\n"
+             "• 최근 속보: 방금 보낸 속보 3건 다시 보기\n"
+             "• 출처는 기사를 쓴 언론사, 시각은 기사 발행 시각이에요.")
+WELCOME_TEXT = "안녕하세요! 새 속보가 나오면 이 방에 바로 알려 드릴게요."
+
+
+def _cut(s: str, n: int) -> str:
+    return s if len(s) <= n else s[:n - 1] + "…"
+
+
+def card(msg: Message) -> dict:
+    """속보 한 건 → TextCard 말풍선 (제목 한 줄 + 출처·시각 + 기사 보기 버튼)."""
+    head = f"{msg.label} {msg.core}"
+    title = _cut(head, TITLE_MAX)
+    lines = []
+    if title != head:  # 제목이 잘렸으면 전체 내용을 설명에 한 번 더
+        lines.append(msg.core)
+    if msg.kind == "correction" and msg.previous:
+        lines.append(f"바뀐 내용: {msg.previous} → {msg.core}")
+    src = msg.source + (f" 외 {msg.others}곳" if msg.others else "")
+    lines.append(f"{src} · {msg.published.strftime('%m-%d %H:%M')}")
+    desc = "\n".join(lines)
+    desc = _cut(desc, CARD_MAX - len(title))
+    c = {"title": title, "description": desc}
+    if msg.link.startswith(("http://", "https://")):
+        c["buttons"] = [{"action": "webLink", "label": "기사 보기", "webLinkUrl": msg.link}]
+    return {"textCard": c}
+
+
+def skill(*outputs: dict) -> dict:
+    return {"version": "2.0", "template": {"outputs": list(outputs)}}
+
+
+def text(s: str) -> dict:
+    return {"simpleText": {"text": s}}
+
+
+class KakaoAPI:
+    def __init__(self, token: str):
+        self.token = token
+
+    def _post(self, path: str, body: dict, headers: dict | None = None) -> dict:
+        req = urllib.request.Request(API + path, data=json.dumps(body).encode(), headers={
+            "Authorization": f"KakaoAK {self.token}", "Content-Type": "application/json", **(headers or {})})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return json.load(resp)
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", "replace")[:300]
+            raise RuntimeError(f"카카오톡 봇 API 실패 {path} (HTTP {e.code}): {detail}") from None
+
+    def send_message(self, group_key: str, skill_response: dict) -> dict:
+        r = self._post("/v1/bot/send_message", {"botGroupKey": group_key, "skillResponse": skill_response})
+        if r.get("sendCount", 0) < 1 or r.get("errorCount", 0):
+            raise RuntimeError(f"카카오톡 봇 전송 실패: {r}")
+        return r
+
+    def callback(self, callback_token: str, skill_response: dict) -> dict:
+        return self._post("/v1/bot/callback", {"skillResponse": skill_response},
+                          {"X-Bot-Callback-Token": callback_token})
+
+
+class KakaoBotSender:
+    """봇이 초대된 그룹채팅방(KAKAO_BOT_GROUP_KEY, 쉼표로 여러 개)에 속보를 보낸다."""
+
+    def __init__(self, token: str | None = None, group_keys: list[str] | str | None = None, api=None):
+        token = token or os.environ.get("KAKAO_BOT_TOKEN", "")
+        keys = group_keys if group_keys is not None else os.environ.get("KAKAO_BOT_GROUP_KEY", "")
+        if isinstance(keys, str):
+            keys = keys.split(",")
+        self.group_keys = [k.strip() for k in keys if k.strip()]
+        if not token or not self.group_keys:
+            raise ValueError("KAKAO_BOT_TOKEN, KAKAO_BOT_GROUP_KEY 를 .env에 넣어 주세요")
+        self.api = api or KakaoAPI(token)
+        self.recent: deque[Message] = deque(maxlen=3)
+
+    def send(self, msg: Message) -> None:
+        failed = 0
+        for key in self.group_keys:
+            try:
+                self.api.send_message(key, skill(card(msg)))
+            except Exception as e:
+                log.error("%s (방 %s…)", e, key[:6])
+                failed += 1
+        if failed:
+            raise RuntimeError(f"카카오톡 봇: {failed}/{len(self.group_keys)}개 방 전송 실패")
+        self.recent.append(msg)
+
+
+class Responder:
+    """멘션·입장 이벤트에 대한 답장 내용 (심사 가이드: 웰컴 메시지, 빈 발화엔 도움말)."""
+
+    def __init__(self, recent=lambda: []):
+        self.recent = recent
+
+    def reply(self, event: str, d: dict) -> dict | None:
+        if event == "ENTRANCE":
+            return skill({"textCard": {"title": "속보봇", "description": WELCOME_TEXT, "buttons": [
+                {"action": "guide", "label": "도움말"},
+                {"action": "message", "label": "최근 속보", "messageText": "최근 속보"}]}})
+        if event != "MESSAGE_CREATE":
+            return None
+        if "최근" in d.get("content", ""):
+            items = list(self.recent())[::-1]
+            if not items:
+                return skill(text("아직 보낸 속보가 없어요. 새 속보가 나오면 바로 알려 드릴게요."))
+            return skill(*[card(m) for m in items[:3]])
+        return skill(text(HELP_TEXT))
+
+
+class GatewayListener:
+    """게이트웨이에 연결해 이벤트를 받고, 끊기면 다시 연결한다 (지수 백오프, 최대 30초)."""
+
+    def __init__(self, token: str, responder: Responder | None = None, on_event=None, api=None):
+        self.token = token
+        self.responder = responder or Responder()
+        self.on_event = on_event
+        self.api = api or KakaoAPI(token)
+        self.session_id = None
+        self.seq = 0
+        self._stop = threading.Event()
+
+    def handle(self, frame: dict) -> None:
+        if frame.get("s") is not None:
+            self.seq = frame["s"]
+        if frame.get("op") != 0:
+            return
+        t, d = frame.get("t", ""), frame.get("d") or {}
+        if self.on_event:
+            self.on_event(t, d)
+        cb = d.get("callbackToken")
+        if not cb:
+            return
+        resp = self.responder.reply(t, d)
+        if resp:
+            try:
+                self.api.callback(cb, resp)
+            except Exception as e:
+                log.warning("카카오톡 봇 답장 실패: %s", e)
+
+    def _connect_once(self) -> None:
+        from .ws import WebSocket
+        ws = WebSocket(GATEWAY)
+        try:
+            hello = json.loads(ws.recv_text())
+            interval = hello.get("d", {}).get("heartbeat_interval", 41250) / 1000 * 0.9
+            if self.session_id:
+                ws.send_text(json.dumps({"op": 6, "d": {"token": self.token, "session_id": self.session_id,
+                                                        "seq": self.seq}}))
+            else:
+                ws.send_text(json.dumps({"op": 2, "d": {"token": self.token}}))
+            beat_stop = threading.Event()
+
+            def beat():
+                while not beat_stop.wait(interval):
+                    try:
+                        ws.send_text(json.dumps({"op": 1}))
+                    except OSError:
+                        return
+            threading.Thread(target=beat, daemon=True).start()
+            try:
+                while not self._stop.is_set():
+                    f = json.loads(ws.recv_text())
+                    if f.get("op") == 3:
+                        self.session_id = f.get("d", {}).get("session_id")
+                        self.seq = 0
+                        log.info("카카오톡 봇 게이트웨이 연결됨")
+                        if self.on_event:
+                            self.on_event("READY", f.get("d", {}))
+                    else:
+                        self.handle(f)
+            finally:
+                beat_stop.set()
+        finally:
+            ws.close()
+
+    def run(self) -> None:
+        from .ws import Closed
+        delay = 1
+        while not self._stop.is_set():
+            started = time.monotonic()
+            try:
+                self._connect_once()
+            except Closed as e:
+                if e.code in (4001, 4003, 4004):
+                    log.error("카카오톡 봇 게이트웨이 중단 (close %s): 4001=토큰 오류, 4004=같은 봇이 다른 곳에 연결됨",
+                              e.code)
+                    return
+                if e.code == 4009:
+                    self.session_id = None
+                log.warning("카카오톡 봇 게이트웨이 끊김 (close %s), 다시 연결합니다", e.code)
+            except Exception as e:
+                log.warning("카카오톡 봇 게이트웨이 연결 실패: %s", e)
+            if time.monotonic() - started > 60:
+                delay = 1
+            self._stop.wait(delay)
+            delay = min(delay * 2, 30)
+
+    def start(self) -> threading.Thread:
+        th = threading.Thread(target=self.run, name="kakao-gateway", daemon=True)
+        th.start()
+        return th
+
+    def stop(self) -> None:
+        self._stop.set()
