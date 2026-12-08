@@ -76,6 +76,7 @@
   "senders": [
     "console",
     "file",
-    "telegram"
+    "telegram",
+    "kakao"
   ]
 }

@@ -1,7 +1,7 @@
 """속보 봇 실행 진입점.
 
 수집(2단계) → 속보 판별·발송문 생성(3단계) → 발송. 발송 채널은 feeds.json의 "senders"로 정한다.
-지금은 console(화면)과 file(outbox.log)만 있고, 카카오톡은 제휴 승인 후 4단계에서 붙인다.
+console(화면), file(outbox.log), telegram, kakao(카카오톡 봇 그룹채팅방)를 쓸 수 있다.
 
 사용법:
   python3 main.py            # 90초마다 계속 수집
@@ -43,6 +43,22 @@ def run_once(config, store, pipeline, senders, silent: bool = False, raw: bool =
     return len(new), len(messages)
 
 
+def start_kakao_listener(senders) -> None:
+    """카카오톡 봇이 멘션·초대에 답하도록 게이트웨이에 연결한다 (KAKAO_BOT_LISTEN=0 이면 끔)."""
+    import os
+    from sokbo.kakao_bot import GatewayListener, KakaoBotSender, Responder
+    token = os.environ.get("KAKAO_BOT_TOKEN")
+    if not token or os.environ.get("KAKAO_BOT_LISTEN", "1") == "0":
+        return
+    kakao = next((s for s in senders if isinstance(s, KakaoBotSender)), None)
+
+    def on_event(t, d):
+        if d.get("botGroupKey"):
+            logging.info("카카오톡 봇 이벤트 %s (방 키 %s)", t, d["botGroupKey"])
+
+    GatewayListener(token, Responder(lambda: kakao.recent if kakao else []), on_event).start()
+
+
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--once", action="store_true", help="한 번만 수집")
@@ -72,6 +88,8 @@ def main() -> None:
         n, m = run_once(config, store, pipeline, senders, raw=args.raw)
         logging.info("새 기사 %d건, 발송 %d건", n, m)
         return
+
+    start_kakao_listener(senders)
 
     # 처음 실행 때는 이미 올라와 있던 기사를 쏟아내지 않도록 기록만 한다.
     n, _ = run_once(config, store, pipeline, senders, silent=True)

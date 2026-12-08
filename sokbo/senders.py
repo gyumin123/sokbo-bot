@@ -1,4 +1,4 @@
-"""발송 채널. 지금은 화면 출력과 파일 기록만 있고, 카카오톡은 제휴 승인 후 4단계에서 채운다."""
+"""발송 채널: 화면, 파일(outbox.log), 텔레그램, 카카오톡 봇(그룹채팅방)."""
 
 import json
 import logging
@@ -7,6 +7,7 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
+from .kakao_bot import KakaoBotSender  # noqa: F401  (build_senders에서 사용)
 from .pipeline import Message
 
 log = logging.getLogger("sokbo.send")
@@ -54,14 +55,6 @@ class TelegramSender:
             if json.load(resp).get("ok") is not True:
                 raise RuntimeError("텔레그램 전송 실패")
 
-
-class KakaoBotSender:
-    """카카오톡 봇 API 메시지 전송. 제휴 승인 후 토큰과 채팅방 정보를 받아 구현한다."""
-
-    def __init__(self, *_, **__):
-        raise NotImplementedError("카카오 제휴 승인 후 구현 예정 (4단계)")
-
-
 def build_senders(names: list[str], root: Path) -> list:
     senders = []
     for name in names:
@@ -75,7 +68,10 @@ def build_senders(names: list[str], root: Path) -> list:
             else:
                 log.warning("텔레그램 키가 없어 텔레그램 발송은 건너뜁니다")
         elif name == "kakao":
-            senders.append(KakaoBotSender())
+            if os.environ.get("KAKAO_BOT_TOKEN") and os.environ.get("KAKAO_BOT_GROUP_KEY"):
+                senders.append(KakaoBotSender())
+            else:
+                log.warning("카카오톡 봇 키가 없어 카카오톡 발송은 건너뜁니다")
         else:
             raise ValueError(f"알 수 없는 발송 채널: {name}")
     return senders
