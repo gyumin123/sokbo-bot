@@ -17,6 +17,7 @@ import urllib.error
 import urllib.request
 from collections import deque
 
+from .category import CATEGORIES, RoomPrefs, default_categories, parse_list, wanted
 from .pipeline import Message
 
 log = logging.getLogger("sokbo.kakao")
@@ -27,9 +28,12 @@ TITLE_MAX = 50      # TextCard title 최대 50자
 CARD_MAX = 400      # TextCard title+description 최대 400자
 
 HELP_TEXT = ("국내 언론사의 [속보]를 골라 이 방에 바로 알려 드려요.\n\n"
+             "• 분야: 받을 분야 보기·고르기 (예: 분야 정치 경제)\n"
              "• 최근 속보: 방금 보낸 속보 3건 다시 보기\n"
              "• 출처는 기사를 쓴 언론사, 시각은 기사 발행 시각이에요.")
-WELCOME_TEXT = "안녕하세요! 새 속보가 나오면 이 방에 바로 알려 드릴게요."
+WELCOME_TEXT = ("안녕하세요! 어떤 분야의 속보를 받을까요?\n"
+                "아래 분야를 누르면 켜지고, 한 번 더 누르면 꺼져요. 고르기 전에는 전체를 보내요.")
+PICK_HINT = "누르면 켜고 끌 수 있어요. [긴급]과 분야를 알 수 없는 속보는 항상 보내요."
 
 
 def _cut(s: str, n: int) -> str:
@@ -46,7 +50,8 @@ def card(msg: Message) -> dict:
     if msg.kind == "correction" and msg.previous:
         lines.append(f"바뀐 내용: {msg.previous} → {msg.core}")
     src = msg.source + (f" 외 {msg.others}곳" if msg.others else "")
-    lines.append(f"{src} · {msg.published.strftime('%m-%d %H:%M')}")
+    cat = f"{msg.category} · " if msg.category else ""
+    lines.append(f"{cat}{src} · {msg.published.strftime('%m-%d %H:%M')}")
     desc = "\n".join(lines)
     desc = _cut(desc, CARD_MAX - len(title))
     c = {"title": title, "description": desc}
@@ -55,8 +60,21 @@ def card(msg: Message) -> dict:
     return {"textCard": c}
 
 
-def skill(*outputs: dict) -> dict:
-    return {"version": "2.0", "template": {"outputs": list(outputs)}}
+def skill(*outputs: dict, quick: list[dict] | None = None) -> dict:
+    t = {"outputs": list(outputs)}
+    if quick:
+        t["quickReplies"] = quick
+    return {"version": "2.0", "template": t}
+
+
+def category_picker() -> list[dict]:
+    """분야 바로가기 버튼 (전체 + 9개 = 10개, 바로가기 최대 개수)."""
+    return [{"label": "전체", "action": "message", "messageText": "분야 전체"}] + [
+        {"label": c, "action": "message", "messageText": f"분야 {c}"} for c in CATEGORIES]
+
+
+def describe(cats: list[str]) -> str:
+    return "전체" if not cats else ", ".join(cats)
 
 
 def text(s: str) -> dict:
@@ -91,7 +109,8 @@ class KakaoAPI:
 class KakaoBotSender:
     """봇이 초대된 그룹채팅방(KAKAO_BOT_GROUP_KEY, 쉼표로 여러 개)에 속보를 보낸다."""
 
-    def __init__(self, token: str | None = None, group_keys: list[str] | str | None = None, api=None):
+    def __init__(self, token: str | None = None, group_keys: list[str] | str | None = None, api=None,
+                 prefs: RoomPrefs | None = None):
         token = token or os.environ.get("KAKAO_BOT_TOKEN", "")
         keys = group_keys if group_keys is not None else os.environ.get("KAKAO_BOT_GROUP_KEY", "")
         if isinstance(keys, str):
@@ -100,11 +119,19 @@ class KakaoBotSender:
         if not token or not self.group_keys:
             raise ValueError("KAKAO_BOT_TOKEN, KAKAO_BOT_GROUP_KEY 를 .env에 넣어 주세요")
         self.api = api or KakaoAPI(token)
+        self.prefs = prefs
         self.recent: deque[Message] = deque(maxlen=3)
+
+    def categories(self, key: str) -> list[str]:
+        """이 방이 받을 분야. 방에서 고른 적 없으면 .env 기본값 (빈 목록 = 전체)."""
+        saved = self.prefs.get(key) if self.prefs else None
+        return saved if saved is not None else default_categories()
 
     def send(self, msg: Message) -> None:
         failed = 0
         for key in self.group_keys:
+            if not wanted(msg, self.categories(key)):
+                continue
             try:
                 self.api.send_message(key, skill(card(msg)))
             except Exception as e:
@@ -118,17 +145,50 @@ class KakaoBotSender:
 class Responder:
     """멘션·입장 이벤트에 대한 답장 내용 (심사 가이드: 웰컴 메시지, 빈 발화엔 도움말)."""
 
-    def __init__(self, recent=lambda: []):
+    def __init__(self, recent=lambda: [], prefs: RoomPrefs | None = None):
         self.recent = recent
+        self.prefs = prefs
+
+    def current(self, room: str) -> list[str]:
+        saved = self.prefs.get(room) if (self.prefs and room) else None
+        return saved if saved is not None else default_categories()
+
+    def choose(self, room: str, content: str) -> dict:
+        """'분야' → 지금 설정 보기, '분야 전체' → 전체, '분야 정치' → 정치 켜기/끄기, '분야 정치 경제' → 그대로 설정."""
+        arg = content.split("분야", 1)[1].strip()
+        cats = self.current(room)
+        if arg:
+            if "전체" in arg:
+                cats = []
+            else:
+                picked = parse_list(arg)
+                if not picked:
+                    return skill(text("모르는 분야예요. 고를 수 있는 분야: " + ", ".join(CATEGORIES)),
+                                 quick=category_picker())
+                if len(picked) == 1:
+                    c = picked[0]
+                    cats = [x for x in cats if x != c] if c in cats else cats + [c]
+                else:
+                    cats = picked
+                if set(cats) == set(CATEGORIES):
+                    cats = []
+            if self.prefs and room:
+                self.prefs.set(room, cats)
+        return skill(text(f"지금 받는 분야: {describe(cats)}\n{PICK_HINT}"), quick=category_picker())
 
     def reply(self, event: str, d: dict) -> dict | None:
+        room = d.get("botGroupKey", "")
         if event == "ENTRANCE":
             return skill({"textCard": {"title": "속보봇", "description": WELCOME_TEXT, "buttons": [
                 {"action": "guide", "label": "도움말"},
-                {"action": "message", "label": "최근 속보", "messageText": "최근 속보"}]}})
+                {"action": "message", "label": "최근 속보", "messageText": "최근 속보"}]}},
+                quick=category_picker())
         if event != "MESSAGE_CREATE":
             return None
-        if "최근" in d.get("content", ""):
+        content = d.get("content", "")
+        if "분야" in content:
+            return self.choose(room, content)
+        if "최근" in content:
             items = list(self.recent())[::-1]
             if not items:
                 return skill(text("아직 보낸 속보가 없어요. 새 속보가 나오면 바로 알려 드릴게요."))

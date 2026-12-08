@@ -20,6 +20,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
+from sokbo.category import Categorizer, RoomPrefs, default_categories  # noqa: E402
 from sokbo.collector import collect_new, load_config  # noqa: E402
 from sokbo.env import load_env  # noqa: E402
 from sokbo.events import EventStore  # noqa: E402
@@ -43,7 +44,7 @@ def run_once(config, store, pipeline, senders, silent: bool = False, raw: bool =
     return len(new), len(messages)
 
 
-def start_kakao_listener(senders) -> None:
+def start_kakao_listener(senders, prefs=None) -> None:
     """카카오톡 봇이 멘션·초대에 답하도록 게이트웨이에 연결한다 (KAKAO_BOT_LISTEN=0 이면 끔)."""
     import os
     from sokbo.kakao_bot import GatewayListener, KakaoBotSender, Responder
@@ -56,13 +57,13 @@ def start_kakao_listener(senders) -> None:
         if d.get("botGroupKey"):
             logging.info("카카오톡 봇 이벤트 %s (방 키 %s)", t, d["botGroupKey"])
 
-    GatewayListener(token, Responder(lambda: kakao.recent if kakao else []), on_event).start()
+    GatewayListener(token, Responder(lambda: kakao.recent if kakao else [], prefs), on_event).start()
 
 
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--once", action="store_true", help="한 번만 수집")
-    p.add_argument("--interval", type=int, default=90, help="수집 간격(초)")
+    p.add_argument("--interval", type=int, default=60, help="수집 간격(초). feeds.json의 interval_seconds가 있으면 그 값")
     p.add_argument("--db", default=str(ROOT / "sokbo.db"))
     p.add_argument("--verbose", action="store_true")
     p.add_argument("--raw", action="store_true", help="판별 없이 수집 기사 전체 출력 (--once와 함께)")
@@ -81,15 +82,21 @@ def main() -> None:
     llm = LLMClient.from_env()
     if llm:
         logging.info("LLM 보조 판단 켜짐 (모델: %s, 하루 최대 %d회)", llm.model, llm.daily_limit)
-    pipeline = Pipeline(EventStore(store.db, llm=llm), config.get("rules"))
-    senders = build_senders(["console"] if args.check else config.get("senders", ["console", "file"]), ROOT)
+    if config.get("interval_seconds"):
+        args.interval = int(config["interval_seconds"])
+    prefs = RoomPrefs(ROOT / "room_prefs.json")
+    pipeline = Pipeline(EventStore(store.db, llm=llm), config.get("rules"), categorize=Categorizer(llm))
+    logging.info("분야 분류: %s, 기본으로 받는 분야: %s", "LLM" if llm else "키워드 규칙",
+                 ", ".join(default_categories()) or "전체")
+    senders = build_senders(["console"] if args.check else config.get("senders", ["console", "file"]), ROOT,
+                            prefs=prefs)
 
     if args.once:
         n, m = run_once(config, store, pipeline, senders, raw=args.raw)
         logging.info("새 기사 %d건, 발송 %d건", n, m)
         return
 
-    start_kakao_listener(senders)
+    start_kakao_listener(senders, prefs)
 
     # 처음 실행 때는 이미 올라와 있던 기사를 쏟아내지 않도록 기록만 한다.
     n, _ = run_once(config, store, pipeline, senders, silent=True)

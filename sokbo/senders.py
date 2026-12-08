@@ -7,6 +7,7 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
+from .category import default_categories, wanted
 from .kakao_bot import KakaoBotSender  # noqa: F401  (build_senders에서 사용)
 from .pipeline import Message
 
@@ -30,7 +31,8 @@ class FileSender:
         if self.path.exists() and self.path.stat().st_size >= self.max_bytes:
             self.path.replace(self.path.with_name(self.path.name + ".1"))
         with self.path.open("a", encoding="utf-8") as f:
-            f.write(f"=== {datetime.now().astimezone():%Y-%m-%d %H:%M:%S} ({msg.kind})\n{msg.render()}\n\n")
+            cat = f", {msg.category}" if msg.category else ""
+            f.write(f"=== {datetime.now().astimezone():%Y-%m-%d %H:%M:%S} ({msg.kind}{cat})\n{msg.render()}\n\n")
 
 
 class TelegramSender:
@@ -48,6 +50,8 @@ class TelegramSender:
         return {"chat_id": self.chat_id, "text": msg.render(), "disable_web_page_preview": True}
 
     def send(self, msg: Message) -> None:
+        if not wanted(msg, default_categories()):  # .env SOKBO_CATEGORIES 로 거름
+            return
         data = json.dumps(self.payload(msg)).encode()
         req = urllib.request.Request(self.API.format(token=self.token), data=data,
                                      headers={"Content-Type": "application/json"})
@@ -55,7 +59,7 @@ class TelegramSender:
             if json.load(resp).get("ok") is not True:
                 raise RuntimeError("텔레그램 전송 실패")
 
-def build_senders(names: list[str], root: Path) -> list:
+def build_senders(names: list[str], root: Path, prefs=None) -> list:
     senders = []
     for name in names:
         if name == "console":
@@ -69,7 +73,7 @@ def build_senders(names: list[str], root: Path) -> list:
                 log.warning("텔레그램 키가 없어 텔레그램 발송은 건너뜁니다")
         elif name == "kakao":
             if os.environ.get("KAKAO_BOT_TOKEN") and os.environ.get("KAKAO_BOT_GROUP_KEY"):
-                senders.append(KakaoBotSender())
+                senders.append(KakaoBotSender(prefs=prefs))
             else:
                 log.warning("카카오톡 봇 키가 없어 카카오톡 발송은 건너뜁니다")
         else:

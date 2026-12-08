@@ -8,7 +8,7 @@ Wants=network-online.target
 Type=simple
 User=__USER__
 WorkingDirectory=__DIR__
-ExecStart=/usr/bin/python3 __DIR__/main.py --interval 90
+ExecStart=/usr/bin/python3 __DIR__/main.py --interval 60
 Restart=always
 RestartSec=30
 # 공유 서버이므로 자원을 제한하고 우선순위를 낮춘다

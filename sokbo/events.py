@@ -44,6 +44,7 @@ class Event:
     sources: list[str] = field(default_factory=list)
     sent_cores: list[str] = field(default_factory=list)  # 지금까지 보낸 내용(대표·후속·정정)
     updated_at: datetime | None = None
+    category: str = ""   # 분야 (정치·경제 등). 정정·후속도 이 분야로 보낸다
 
     def best_match(self, core: str) -> float:
         return max((similarity(core, c) for c in self.sent_cores), default=0.0)
@@ -66,13 +67,18 @@ class EventStore:
         self.llm_low = llm_low    # 이 점수 이상 ~ threshold 미만이 "애매한 구간"
         self.llm_candidates = llm_candidates
         self.db.executescript(SCHEMA)
+        cols = {r[1] for r in self.db.execute("PRAGMA table_info(events)")}
+        if "category" not in cols:  # 이전 버전 DB에 분야 칸 추가
+            self.db.execute("ALTER TABLE events ADD COLUMN category TEXT DEFAULT ''")
+            self.db.commit()
         self.threshold = threshold
         self.window = timedelta(hours=window_hours)
 
     def _row(self, r) -> Event:
         return Event(id=r[0], first_title=r[1], first_source=r[2], first_link=r[3],
                      first_published=datetime.fromisoformat(r[4]), sources=json.loads(r[5]),
-                     sent_cores=json.loads(r[6]), updated_at=datetime.fromisoformat(r[7]))
+                     sent_cores=json.loads(r[6]), updated_at=datetime.fromisoformat(r[7]),
+                     category=r[8] or "")
 
     def recent(self, now: datetime) -> list[Event]:
         cutoff = (now - self.window).isoformat()
@@ -97,15 +103,16 @@ class EventStore:
                     return ev, s
         return None, (scored[0][0] if scored else 0.0)
 
-    def create(self, core: str, source: str, link: str, published: datetime, now: datetime) -> Event:
+    def create(self, core: str, source: str, link: str, published: datetime, now: datetime,
+               category: str = "") -> Event:
         cur = self.db.execute(
-            "INSERT INTO events (first_title, first_source, first_link, first_published, sources, sent_cores, updated_at)"
-            " VALUES (?,?,?,?,?,?,?)",
+            "INSERT INTO events (first_title, first_source, first_link, first_published, sources, sent_cores,"
+            " updated_at, category) VALUES (?,?,?,?,?,?,?,?)",
             (core, source, link, published.isoformat(), json.dumps([source], ensure_ascii=False),
-             json.dumps([core], ensure_ascii=False), now.isoformat()),
+             json.dumps([core], ensure_ascii=False), now.isoformat(), category),
         )
         self.db.commit()
-        return Event(cur.lastrowid, core, source, link, published, [source], [core], now)
+        return Event(cur.lastrowid, core, source, link, published, [source], [core], now, category)
 
     def save(self, ev: Event, now: datetime) -> None:
         ev.updated_at = now

@@ -65,12 +65,12 @@ class LLMClient:
                     return json.load(resp)
             raise
 
-    def chat(self, system: str, user: str) -> str | None:
+    def chat(self, system: str, user: str, max_tokens: int = 20) -> str | None:
         if not self._allowed():
             return None
         self._count += 1
         try:
-            data = self._post({"model": self.model, "temperature": 0, "max_tokens": 20,
+            data = self._post({"model": self.model, "temperature": 0, "max_tokens": max_tokens,
                                "messages": [{"role": "system", "content": system},
                                             {"role": "user", "content": user}]})
             self._fail = 0

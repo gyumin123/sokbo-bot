@@ -4,3 +4,5 @@ outbox.log
 __pycache__/
 *.pyc
 outbox.log.1
+room_prefs.json
+room_prefs.tmp

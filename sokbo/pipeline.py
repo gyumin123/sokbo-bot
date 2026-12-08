@@ -39,6 +39,7 @@ class Message:
     link: str
     previous: str = ""   # 정정일 때 기존 내용
     event_id: int = 0
+    category: str = ""   # 분야 (받을 분야 거르기에 씀, 본문 형식에는 넣지 않음)
 
     def render(self) -> str:
         src = self.source + (f" 외 {self.others}곳" if self.others else "")
@@ -58,8 +59,9 @@ def _label(tags: list[str], category: str) -> str:
 
 
 class Pipeline:
-    def __init__(self, events: EventStore, rules: dict | None = None):
+    def __init__(self, events: EventStore, rules: dict | None = None, categorize=None):
         self.rules = {**DEFAULT_RULES, **(rules or {})}
+        self.categorize = categorize  # 선택: 제목 → 분야 (sokbo.category.Categorizer)
         self.events = events
         self.events.threshold = self.rules["same_event_threshold"]
         self.events.window = timedelta(hours=self.rules["event_window_hours"])
@@ -92,9 +94,10 @@ class Pipeline:
             if ev is None:
                 if c.category in (CORRECTION, FOLLOWUP):
                     continue  # 보낸 적 없는 사건의 정정·(종합)은 속보로 보내지 않는다
-                ev = self.events.create(c.core, a.source, a.link, published, now)
+                cat = self.categorize(c.core) if self.categorize else ""
+                ev = self.events.create(c.core, a.source, a.link, published, now, category=cat)
                 msg = Message("breaking", _label(c.tags, c.category), c.core, a.source, 0, published, a.link,
-                              event_id=ev.id)
+                              event_id=ev.id, category=cat)
                 pending[ev.id] = msg
                 messages.append(msg)
                 continue
@@ -108,11 +111,11 @@ class Pipeline:
             if c.category == CORRECTION and new_content:
                 prev = max(ev.sent_cores, key=lambda s: similarity(s, c.core))
                 messages.append(Message("correction", "[정정]", c.core, a.source, 0, published, a.link,
-                                        previous=prev, event_id=ev.id))
+                                        previous=prev, event_id=ev.id, category=ev.category))
                 ev.sent_cores.append(c.core)
             elif c.is_followup and new_content and ev.id not in pending:
                 messages.append(Message("followup", "[후속]", c.core, a.source, 0, published, a.link,
-                                        event_id=ev.id))
+                                        event_id=ev.id, category=ev.category))
                 ev.sent_cores.append(c.core)
             self.events.save(ev, now)
         return messages
