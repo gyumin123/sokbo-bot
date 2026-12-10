@@ -17,7 +17,7 @@ import urllib.error
 import urllib.request
 from collections import deque
 
-from .category import CATEGORIES, RoomPrefs, default_categories, parse_list, wanted
+from .category import CATEGORIES, RoomPrefs, apply_choice, default_categories, wanted
 from .pipeline import Message
 
 log = logging.getLogger("sokbo.kakao")
@@ -158,20 +158,10 @@ class Responder:
         arg = content.split("분야", 1)[1].strip()
         cats = self.current(room)
         if arg:
-            if "전체" in arg:
-                cats = []
-            else:
-                picked = parse_list(arg)
-                if not picked:
-                    return skill(text("모르는 분야예요. 고를 수 있는 분야: " + ", ".join(CATEGORIES)),
-                                 quick=category_picker())
-                if len(picked) == 1:
-                    c = picked[0]
-                    cats = [x for x in cats if x != c] if c in cats else cats + [c]
-                else:
-                    cats = picked
-                if set(cats) == set(CATEGORIES):
-                    cats = []
+            cats = apply_choice(cats, arg)
+            if cats is None:
+                return skill(text("모르는 분야예요. 고를 수 있는 분야: " + ", ".join(CATEGORIES)),
+                             quick=category_picker())
             if self.prefs and room:
                 self.prefs.set(room, cats)
         return skill(text(f"지금 받는 분야: {describe(cats)}\n{PICK_HINT}"), quick=category_picker())

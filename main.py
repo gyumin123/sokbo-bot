@@ -60,6 +60,19 @@ def start_kakao_listener(senders, prefs=None) -> None:
     GatewayListener(token, Responder(lambda: kakao.recent if kakao else [], prefs), on_event).start()
 
 
+def start_telegram_listener(senders, prefs=None) -> None:
+    """텔레그램 봇이 /category·/recent 명령과 분야 버튼에 답하도록 롱폴링을 켠다 (TELEGRAM_LISTEN=0 이면 끔)."""
+    import os
+    from sokbo.telegram_bot import Responder, TelegramAPI, TelegramSender, UpdateListener
+    token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    if not token or os.environ.get("TELEGRAM_LISTEN", "1") == "0":
+        return
+    tg = next((s for s in senders if isinstance(s, TelegramSender)), None)
+    if tg is None:  # feeds.json senders에 telegram이 없거나 채팅 ID가 없으면 답장도 켜지 않는다
+        return
+    UpdateListener(TelegramAPI(token), Responder(lambda: tg.recent, prefs, lambda: tg.chat_ids)).start()
+
+
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--once", action="store_true", help="한 번만 수집")
@@ -97,6 +110,7 @@ def main() -> None:
         return
 
     start_kakao_listener(senders, prefs)
+    start_telegram_listener(senders, prefs)
 
     # 처음 실행 때는 이미 올라와 있던 기사를 쏟아내지 않도록 기록만 한다.
     n, _ = run_once(config, store, pipeline, senders, silent=True)

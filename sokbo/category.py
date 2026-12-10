@@ -4,7 +4,7 @@
   그래도 모르면 "기타"로 둔다. "기타"와 [긴급]은 받을 분야 설정과 상관없이 항상 보낸다
   (분류를 잘못해서 중요한 속보를 놓치지 않도록).
 - 받을 분야 기본값은 .env의 SOKBO_CATEGORIES (쉼표 구분, 비우면 전체).
-- 카카오톡 방마다 "@봇 분야 정치 경제"로 따로 정할 수 있고, room_prefs.json에 저장한다.
+- 카카오톡 방·텔레그램 채팅마다 "@봇 분야 정치 경제"로 따로 정할 수 있고, room_prefs.json에 저장한다.
 """
 
 import json
@@ -77,6 +77,22 @@ def parse_list(text: str) -> list[str]:
         if c and c != OTHER and c not in out:
             out.append(c)
     return out
+
+
+def apply_choice(current: list[str], arg: str) -> list[str] | None:
+    """방에서 고른 분야 반영. '전체' → [] , '정치' 하나 → 켜기/끄기, '정치 경제' → 그대로 설정.
+    아는 분야가 하나도 없으면 None. 아홉 분야를 모두 켜면 전체([])로 본다."""
+    if "전체" in arg:
+        return []
+    picked = parse_list(arg)
+    if not picked:
+        return None
+    if len(picked) == 1:
+        c = picked[0]
+        cats = [x for x in current if x != c] if c in current else current + [c]
+    else:
+        cats = picked
+    return [] if set(cats) == set(CATEGORIES) else cats
 
 
 class Categorizer:
