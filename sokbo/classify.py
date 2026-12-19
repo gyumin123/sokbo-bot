@@ -2,6 +2,7 @@
 
 - [ ], 【 】, < >, ( ) 로 감싼 것을 모두 말머리로 본다.
 - 제목 어디에 있어도 인정하고, 괄호 안 띄어쓰기는 무시한다.
+- [속보/종합]·[단독·속보]처럼 한 괄호에 이어 쓴 말머리는 각각 말머리로 본다.
 - 말머리가 여러 개면 우선순위가 높은 분류를 따른다: 정정 > 발송 > 조건부 > 제외 > 후속전용.
   (예: [1보 정정] → 정정, [단독][속보] → 발송, [특징주]...(종합) → 조건부)
 - (종합)·[종합2보]·[상보]는 "후속전용"이다. 실제 RSS에서 일반 기사 끝에도 (종합)이 매우 많이 붙기 때문에,
@@ -37,6 +38,8 @@ EXCLUDE_TAGS = {
     "보도자료", "PR", "AD", "기업뉴스", "신제품",
 }
 FOLLOWUP_PATTERNS = [re.compile(p) for p in (r"^[2-9]\d*보$", r"^종합\d*보?$", r"^상보$", r"^[2-9]\d*신$")]
+
+_JOINERS = re.compile(r"[\s/·ㆍ・•,+|]+")  # 한 괄호 안 말머리 사이 구분자
 
 _RANK = {CORRECTION: 5, SEND: 4, CONDITIONAL: 3, EXCLUDE: 2, FOLLOWUP: 1, NONE: 0}
 
@@ -74,6 +77,12 @@ def extract_tags(title: str) -> tuple[list[str], str]:
         tag = re.sub(r"\s+", "", raw)
         if _tag_category(tag) != NONE:
             tags.append(tag)
+            return " "
+        # [속보/종합], [단독·속보], [속보·1보]처럼 한 괄호에 여러 말머리를 이어 쓴 경우:
+        # 나눈 조각이 모두 말머리일 때만 인정한다 ((美·中) 같은 본문 괄호는 그대로 둔다)
+        parts = [p for p in _JOINERS.split(raw) if p]
+        if len(parts) > 1 and all(_tag_category(p) != NONE for p in parts):
+            tags.extend(parts)
             return " "
         return m.group(0)  # 말머리가 아닌 괄호(예: (서울=연합뉴스))는 그대로 둔다
 

@@ -129,6 +129,14 @@ class TelegramError(RuntimeError):
         self.parameters = parameters or {}
 
 
+def retriable(e: Exception) -> bool:
+    """잠시 뒤 다시 보내면 될 수 있는 실패인지. 네트워크 오류·시간 초과·텔레그램 서버 오류·429는 다시 보내고,
+    봇 차단(403)·없는 채팅(400)·토큰 오류(401) 같은 것은 다시 보내도 안 되므로 보내지 않는다."""
+    if isinstance(e, TelegramError):
+        return e.code == 429 or e.code >= 500 or e.code == 0
+    return isinstance(e, (OSError, TimeoutError, ValueError))  # URLError·연결 끊김·응답이 JSON이 아님
+
+
 class TelegramAPI:
     def __init__(self, token: str, sleep=time.sleep):
         self.token = token
@@ -353,6 +361,12 @@ class TelegramSender:
                 sent += 1
                 self._note(cid, msg, "sent", "sent", detail)
             except Exception as e:
+                if self.delivery is not None and retriable(e):
+                    # 잠깐 끊긴 것일 수 있으니 대기열에 두고 다음 주기부터 다시 보낸다 (tick)
+                    log.warning("%s (채팅 %s): 잠시 뒤 다시 보냅니다", e, cid)
+                    self.delivery.add_retry(cid, star + text, markup, self._note_fields(msg, detail))
+                    self._note(cid, msg, "skip", "failed", "잠시 뒤 다시 보냄: " + str(e)[:80])
+                    continue
                 log.error("%s (채팅 %s)", e, cid)
                 failed += 1
                 self._note(cid, msg, "skip", "failed", str(e)[:100])
@@ -361,20 +375,56 @@ class TelegramSender:
         if sent:
             self.recent.append(msg)
 
+    @staticmethod
+    def _note_fields(msg: Message, detail: str) -> dict:
+        return dict(title=msg.core, core=msg.core, source=msg.source, link=msg.link,
+                    published=msg.published.isoformat() if msg.published else None,
+                    detail=detail, event_id=msg.event_id)
+
+    def retry_failed(self, now: float | None = None) -> None:
+        """대기열에 둔 실패한 속보를 다시 보낸다. 또 실패하면 간격을 늘려 다음에 다시."""
+        for r in self.delivery.due_retries(now):
+            cid = r["chat_id"]
+            if cid not in self.chat_ids:  # 받는 목록에서 빠진 채팅
+                self.delivery.retry_done(r["id"])
+                continue
+            try:
+                self._send_one(cid, r["text"], r["markup"])
+            except Exception as e:
+                if retriable(e):
+                    log.warning("재전송 실패 %d번째 (채팅 %s): %s", r["attempts"], cid, e)
+                    self.delivery.retry_later(r["id"], r["attempts"], now)
+                else:
+                    log.error("재전송 포기 (채팅 %s): %s", cid, e)
+                    self.delivery.retry_done(r["id"])
+                continue
+            self.delivery.retry_done(r["id"])
+            log.info("재전송 성공 (채팅 %s, %d번째): %s", cid, r["attempts"], r["text"].split("\n", 1)[0][:60])
+            n = r["note"] or {}
+            if self.journal is not None and n:
+                self.journal.record(title=n.get("title", ""), core=n.get("core", ""), source=n.get("source", ""),
+                                    link=n.get("link", ""),
+                                    published=datetime.fromisoformat(n["published"]) if n.get("published") else None,
+                                    verdict="sent", reason="sent", detail=(n.get("detail") or "") + " 재전송",
+                                    event_id=n.get("event_id", 0), chat_id=cid)
+
 
     def tick(self, now: datetime | None = None) -> None:
         """수집 주기마다 부른다: 방해 금지가 끝난 채팅에 모아 둔 속보를 보내고, 요약 시각이면 요약을 보낸다."""
         if self.delivery is None:
             return
+        self.retry_failed()
         now = dl.kst(now)
         for cid in self.delivery.queued_chats():
             if cid not in self.chat_ids or dl.in_quiet(self.pref(dl.QUIET_KEY, cid), now):
                 continue
-            items = self.delivery.take(cid)
-            if items:
-                head = f"🌙 방해 금지 시간 동안 온 속보 {len(items)}건이에요."
-                for part in dl.chunk(head, items):
-                    self._try_send(cid, part)
+            rows = self.delivery.peek(cid)
+            if rows:
+                head = f"🌙 방해 금지 시간 동안 온 속보 {len(rows)}건이에요."
+                for part, last_id in dl.chunk_rows(head, rows):
+                    if not self._try_send(cid, part):
+                        break  # 못 보낸 것부터는 대기열에 남겨 다음 주기에 다시 보낸다
+                    self.delivery.drop_upto(cid, last_id)
         if self.journal is None:
             return
         for cid in list(self.chat_ids):
@@ -387,11 +437,13 @@ class TelegramSender:
                 for part in dl.chunk_lines(text):
                     self._try_send(cid, HTML(part))
 
-    def _try_send(self, cid, text: str) -> None:
+    def _try_send(self, cid, text: str) -> bool:
         try:
             self._send_one(cid, text)
+            return True
         except Exception as e:
             log.error("%s (채팅 %s)", e, cid)
+            return False
 
 
 class Responder:
@@ -651,15 +703,16 @@ class Responder:
             return "놓친 속보로 신고했어요. 분야 분류가 틀렸는지 모아 볼게요."
         return "놓친 속보로 신고했어요. 비슷한 경우 AI가 참고해 보낼게요."
 
-    def feedback_view(self) -> tuple[str, None]:
+    def feedback_view(self, chat_id=None) -> tuple[str, None]:
+        """이 채팅에서 들어온 신고만 보여 준다 (다른 채팅 사람의 이름·신고는 보이지 않게)."""
         if self.journal is None:
             return "신고 기록이 꺼져 있어요.", None
-        counts = self.journal.feedback_counts()
-        items = self.journal.recent_feedback()
+        counts = self.journal.feedback_counts(chat_id=chat_id)
+        items = self.journal.recent_feedback(chat_id=chat_id)
         if not items:
-            return ("최근 7일 동안 들어온 오판 신고가 없어요.\n"
+            return ("최근 7일 동안 이 채팅에서 들어온 오판 신고가 없어요.\n"
                     "속보 아래 [🔁 이미 받은 소식이에요] 버튼이나 /why 답의 [📮 놓친 속보로 신고] 버튼으로 신고할 수 있어요."), None
-        lines = [f"최근 7일 오판 신고: 중복 {counts.get('duplicate', 0)}건, 놓침 {counts.get('missed', 0)}건", ""]
+        lines = [f"이 채팅의 최근 7일 오판 신고: 중복 {counts.get('duplicate', 0)}건, 놓침 {counts.get('missed', 0)}건", ""]
         for f in items:
             kind = "중복" if f["kind"] == "duplicate" else "놓침"
             why = f" ({REASONS.get(f['reason'], '')})" if f["kind"] == "missed" and f["reason"] in REASONS else ""
@@ -722,7 +775,7 @@ class Responder:
         if cmd in ("why", "왜"):
             return self.why(chat_id, arg)
         if cmd in ("feedback", "신고"):
-            return self.feedback_view()
+            return self.feedback_view(chat_id)
         if not cmd and free_text:
             routed = self.route(text, use_llm)
             if routed:
@@ -753,7 +806,8 @@ class UpdateListener:
             m = q.get("message") or {}
             chat_id = (m.get("chat") or {}).get("id")
             data = q.get("data", "")
-            if chat_id is None or not data.startswith(("cat:", "unmute:", "unwatch:", "fb:")):
+            if (chat_id is None or not data.startswith(("cat:", "unmute:", "unwatch:", "fb:"))
+                    or not self.registered(chat_id)):
                 self.api.answer_callback(q["id"])
                 return
             if data.startswith("fb:"):
@@ -806,6 +860,14 @@ class UpdateListener:
             reply_from = ((m.get("reply_to_message") or {}).get("from") or {}).get("id")
             if self.bot_id is not None and reply_from == self.bot_id:
                 called = True
+        if not self.registered(cid):
+            # 받는 목록에 없는 채팅: /start 에만 등록 방법(채팅 번호)을 알려 주고 나머지는 답하지 않는다
+            # (AI 호출 한도를 쓰거나, 설정·신고 기록을 남기거나, 다른 채팅의 기록을 보지 못하게)
+            if re.match(r"^/start(@\w+)?(\s|$)", text.strip(), re.I):
+                self.api.send_message(cid, self.responder.welcome(cid), reply_to=m.get("message_id"))
+            else:
+                log.info("받는 목록에 없는 채팅 %s 의 말은 답하지 않음: %r", cid, text[:40])
+            return
         r = self.responder.on_text(cid, text, free_text=True, use_llm=called)
         if r is None and m["chat"].get("type") == "private":
             r = (HELP_TEXT, None)  # 1:1 채팅에서는 모르는 말에 도움말로 답한다
@@ -814,6 +876,10 @@ class UpdateListener:
         if r:
             log.info("텔레그램 채팅 %s 요청 %r → %s", cid, text[:60], r[0].split("\n", 1)[0][:60])
             self.api.send_message(cid, r[0], r[1], reply_to=m.get("message_id"))
+
+    def registered(self, chat_id) -> bool:
+        """TELEGRAM_CHAT_ID(받는 목록)에 있는 채팅인지."""
+        return str(chat_id) in {str(c) for c in self.responder.chat_ids()}
 
     def on_feedback(self, q: dict, chat_id, m: dict, data: str) -> None:
         _, kind, ref = (data.split(":", 2) + ["", ""])[:3]

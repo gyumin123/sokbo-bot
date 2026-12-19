@@ -5,17 +5,23 @@
   모아 둔 속보는 sokbo.db(quiet_queue 표)에 두므로 봇이 다시 켜져도 사라지지 않는다.
 - 요약: digest:tg:<채팅> = [시, 시 …] (저장 안 했으면 .env SOKBO_DIGEST_HOURS, 기본 8,20).
   빈 목록이면 끔. 정한 시각에 지난 12시간 동안 이 채팅에 보낸 속보를 사건별 한 줄로 묶어 보낸다.
+- 재전송: 네트워크 끊김·텔레그램 서버 오류로 못 보낸 속보는 retry_queue 표에 두고 1분, 2분, 4분 … 간격으로
+  다시 보낸다. 처음 실패하고 3시간이 지나면 버린다.
 시각은 한국 시간(Asia/Seoul)으로 본다.
 """
 
 import html
 import json
+import logging
 import os
 import re
 import sqlite3
 import threading
+import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
+
+log = logging.getLogger("sokbo.delivery")
 
 KST = ZoneInfo("Asia/Seoul")
 QUIET_KEY = "quiet:"
@@ -35,7 +41,19 @@ CREATE TABLE IF NOT EXISTS digest_sent (
     slot TEXT NOT NULL,
     PRIMARY KEY (chat_id, slot)
 );
+CREATE TABLE IF NOT EXISTS retry_queue (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id TEXT NOT NULL,
+    first_at REAL NOT NULL,      -- 처음 실패한 때 (유닉스 초)
+    next_at REAL NOT NULL,       -- 다음에 다시 보낼 때
+    attempts INTEGER NOT NULL DEFAULT 1,
+    text TEXT NOT NULL,
+    markup TEXT,                 -- JSON (버튼)
+    note TEXT                    -- JSON (보내지면 판단 기록에 남길 내용)
+);
 """
+RETRY_GIVE_UP = 3 * 3600   # 처음 실패하고 이만큼(초) 지나면 버린다 (지침: 3시간 지난 속보는 보내지 않음)
+RETRY_MAX_WAIT = 1800      # 다시 보내는 간격은 1분, 2분, 4분 … 최대 30분
 
 
 def kst(now: datetime | None = None) -> datetime:
@@ -123,6 +141,57 @@ class Delivery:
                 self.db.commit()
         return [r[1] for r in rows]
 
+    def peek(self, chat_id) -> list[tuple[int, str]]:
+        """모아 둔 속보 (id, 한 건). 지우지 않는다: 보낸 뒤 drop_upto 로 지운다."""
+        with self.lock:
+            return self.db.execute("SELECT id, line FROM quiet_queue WHERE chat_id=? ORDER BY id",
+                                   (str(chat_id),)).fetchall()
+
+    def drop_upto(self, chat_id, last_id: int) -> None:
+        with self.lock:
+            self.db.execute("DELETE FROM quiet_queue WHERE chat_id=? AND id<=?", (str(chat_id), last_id))
+            self.db.commit()
+
+    # ---- 실패한 발송 다시 보내기 ----------------------------------------------
+    def add_retry(self, chat_id, text: str, markup: dict | None = None, note: dict | None = None,
+                  now: float | None = None) -> None:
+        now = time.time() if now is None else now
+        with self.lock:
+            self.db.execute("INSERT INTO retry_queue (chat_id, first_at, next_at, attempts, text, markup, note)"
+                            " VALUES (?,?,?,1,?,?,?)",
+                            (str(chat_id), now, now + 60, text, json.dumps(markup) if markup else None,
+                             json.dumps(note, ensure_ascii=False) if note else None))
+            self.db.commit()
+
+    def due_retries(self, now: float | None = None) -> list[dict]:
+        """다시 보낼 때가 된 건 (오래된 것부터). 너무 오래된 건은 지우고 돌려주지 않는다."""
+        now = time.time() if now is None else now
+        with self.lock:
+            stale = self.db.execute("SELECT chat_id, text FROM retry_queue WHERE first_at < ?",
+                                    (now - RETRY_GIVE_UP,)).fetchall()
+            if stale:
+                self.db.execute("DELETE FROM retry_queue WHERE first_at < ?", (now - RETRY_GIVE_UP,))
+                self.db.commit()
+            rows = self.db.execute("SELECT id, chat_id, attempts, text, markup, note FROM retry_queue"
+                                   " WHERE next_at <= ? ORDER BY id", (now,)).fetchall()
+        for chat_id, text in stale:
+            log.error("텔레그램 재전송 포기 (%d시간 넘게 실패, 채팅 %s): %s",
+                      RETRY_GIVE_UP // 3600, chat_id, text.split("\n", 1)[0][:80])
+        return [dict(id=r[0], chat_id=r[1], attempts=r[2], text=r[3], markup=json.loads(r[4]) if r[4] else None,
+                     note=json.loads(r[5]) if r[5] else None) for r in rows]
+
+    def retry_done(self, retry_id: int) -> None:
+        with self.lock:
+            self.db.execute("DELETE FROM retry_queue WHERE id=?", (retry_id,))
+            self.db.commit()
+
+    def retry_later(self, retry_id: int, attempts: int, now: float | None = None) -> None:
+        now = time.time() if now is None else now
+        with self.lock:
+            self.db.execute("UPDATE retry_queue SET attempts=?, next_at=? WHERE id=?",
+                            (attempts + 1, now + min(60 * 2 ** attempts, RETRY_MAX_WAIT), retry_id))
+            self.db.commit()
+
     def mark_digest(self, chat_id, slot: str) -> bool:
         """이 시각 요약을 처음 보내는 거면 True (같은 시각에 두 번 보내지 않게)."""
         with self.lock:
@@ -135,6 +204,20 @@ def queue_line(msg) -> str:
     """방해 금지 동안 모아 둘 한 건 (나중에 한 통으로 합친다)."""
     src = msg.source + (f" 외 {msg.others}곳" if msg.others else "")
     return f"{msg.label} {msg.core}\n  {src} · {msg.published.astimezone(KST):%H:%M} · {msg.link}"
+
+
+def chunk_rows(header: str, rows: list[tuple[int, str]], limit: int = 4000) -> list[tuple[str, int]]:
+    """chunk 와 같이 나누되, 한 통마다 그 안의 마지막 건 id를 함께 (보낸 만큼만 대기열에서 지우려고)."""
+    out, cur, last = [], header, None
+    for rid, it in rows:
+        if len(cur) + len(it) + 2 > limit and cur != header:
+            out.append((cur, last))
+            cur = "(이어서)"
+        cur += "\n\n" + it
+        last = rid
+    if last is not None:
+        out.append((cur, last))
+    return out
 
 
 def chunk(header: str, items: list[str], limit: int = 4000) -> list[str]:
