@@ -189,6 +189,18 @@ class LLMAssistTest(unittest.TestCase):
         ev = next(e for e in p.events.recent(NOW) if "위성락" in e.first_title)
         self.assertIn("SBS", ev.sources)
 
+    def test_index_close_sent_separately(self):
+        """LLM이 코스닥 마감을 코스피 소식과 같다고 봐도 따로 보낸다."""
+        p = Pipeline(EventStore(sqlite3.connect(":memory:"), llm=FakeLLM(True)))  # 늘 첫 번째와 같다고 답함
+        send = lambda t, s="연합뉴스": len(p.process([art("[속보] " + t, s)], NOW))
+        self.assertEqual(send("코스피, 혼조세 끝에 약보합…코스닥은 강세"), 1)
+        self.assertEqual(send("코스피, 3.21포인트(0.06%) 내린 5150.48에 마감"), 1)
+        self.assertEqual(send("코스닥, 3.46포인트(0.47%) 오른 746.92에 마감"), 1)
+        self.assertEqual(send("코스피 0.06%↓ 5150.48 마감", "뉴시스"), 0)  # 같은 지수의 마감은 한 번만
+        self.assertEqual(send("코스닥 0.47%↑ 746.92 마감", "뉴시스"), 0)
+        self.assertEqual(send("코스피 0.06% 내린 5150.48 마감…코스닥은 0.47% 오른 746.92", "이데일리"), 0)  # 둘 다 이미 보냄
+        self.assertEqual(send("코스닥 장중 강세", "뉴시스"), 0)            # 마감이 아니면 LLM 판단대로
+
     def test_client_already_sent(self):
         from sokbo.llm import LLMClient
         c = LLMClient("https://x/v1", "k", "m")
