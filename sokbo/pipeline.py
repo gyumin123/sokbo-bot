@@ -12,12 +12,15 @@
    - 그 밖에는 출처 수만 늘리고 보내지 않음
 """
 
+import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from .classify import CONDITIONAL, CORRECTION, FOLLOWUP, SEND, classify
 from .events import EventStore, similarity
 from .models import Article
+
+log = logging.getLogger("sokbo.pipeline")
 
 DEFAULT_RULES = {
     "max_age_hours": 3,
@@ -86,6 +89,7 @@ class Pipeline:
             return False
         answer = self.events.llm.has_new_info(core, ev.sent_cores) if self.events.llm else None
         if answer is not None:
+            log.info("AI 판단: 후속 %s: %s", "보냄" if answer else "새 사실 없어 안 보냄", core)
             return answer
         return new_number or ev.coverage(core) < self.rules["covered_threshold"]
 
