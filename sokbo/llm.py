@@ -28,12 +28,25 @@ SAME_EVENT_PROMPT = (
 
 NEW_INFO_PROMPT = (
     "이미 보낸 속보 제목들과, 같은 사건의 새 기사 제목이 주어진다. "
-    "새 제목에 이미 보낸 제목들에는 없는 중요한 새 사실이 있는지 판단하라. "
-    "새 사실의 예: 사망·부상 등 인원이나 금액·수치의 변화, 구속·해제·확정·수습 같은 상황 진전, "
-    "새로 밝혀진 원인·혐의, 새로운 발표·결정·대응. "
-    "새 사실이 아닌 예: 같은 내용을 말만 바꾸거나 순서를 바꾼 것, 이미 보낸 내용의 일부만 담은 것, "
-    "같은 수치를 다르게 표현한 것, 건물 층수·나이·성별·별명 같은 사소한 설명만 덧붙인 것. "
+    "독자에게 알림을 한 번 더 보낼 만큼 상황이 크게 달라졌는지 엄격하게 판단하라. "
+    "true인 예: 사망·부상·실종자 수가 늘거나 바뀜, 구속·체포·선고·확정·가결·해제·수습처럼 단계가 바뀜, "
+    "원인이나 용의자가 새로 밝혀짐, 정부·당사자의 새로운 중대 결정. "
+    "false인 예: 같은 내용을 말만 바꾼 것, 이미 보낸 내용의 일부나 요약, 같은 수치를 다르게 표현한 것, "
+    "세부 내역·배경·나이·장소 설명을 덧붙인 것(예: 당첨자 수를 보낸 뒤 자동·수동 구분), "
+    "반응·논평·소감·전망을 덧붙인 것, 비슷한 일을 하는 곳이 하나 더 늘어난 것. "
+    "애매하면 false로 답하라. "
     '반드시 JSON 한 줄로만 답하라: {"new": true} 또는 {"new": false}'
+)
+
+ALREADY_SENT_PROMPT = (
+    "최근에 보낸 속보 목록(번호: 제목)과 새 속보 제목이 주어진다. "
+    "새 제목의 핵심 소식이 목록에 이미 담겨 있으면 그 번호를, 아니면 0을 답하라. "
+    "번호를 답할 예: 표현·언론사·인용한 사람만 다르고 같은 소식, 이미 보낸 소식의 일부나 요약, "
+    "같은 행사·사건의 소요 시간·장소·분위기·절차 같은 곁가지 설명. "
+    "0을 답할 예: 같은 인물이나 행사라도 주제가 다른 새 발표·결정·발언, 다른 사건, "
+    "사상자 수가 바뀌거나 단계가 넘어간 새 상황, 전보다 훨씬 강한 경고·위협·조치, "
+    "서로 다른 지수·종목·기관의 결과(예: 코스피와 코스닥). "
+    '반드시 JSON 한 줄로만 답하라: {"same": 번호}'
 )
 
 
@@ -102,14 +115,28 @@ class LLMClient:
         lines = "\n".join(f"- {s}" for s in sent)
         return self._ask_bool(NEW_INFO_PROMPT, f"이미 보낸 제목:\n{lines}\n\n새 제목: {core}", "new")
 
+    def already_sent(self, core: str, sent: list[str]) -> int | None:
+        """새 속보의 소식이 이미 담긴 제목의 순번(1부터). 없으면 0, 판단하지 못하면 None."""
+        lines = "\n".join(f"{i}: {s}" for i, s in enumerate(sent, 1))
+        n = self._ask(ALREADY_SENT_PROMPT, f"보낸 속보:\n{lines}\n\n새 속보: {core}", "same")
+        if isinstance(n, bool) or not isinstance(n, int) or not 0 <= n <= len(sent):
+            return None
+        return n
+
     def _ask_bool(self, prompt: str, user: str, key: str) -> bool | None:
+        answer = self._ask(prompt, user, key)
+        return None if answer is None else bool(answer)
+
+    def _ask(self, prompt: str, user: str, key: str):
         # 답은 짧지만, 생각 과정도 토큰으로 세는 모델은 한도가 작으면 빈 답을 준다
         out = self.chat(prompt, user, max_tokens=300)
         if not out:
+            if out is not None:
+                log.warning("LLM이 빈 답을 줌 (%s)", key)
             return None
         try:
             start, end = out.index("{"), out.rindex("}") + 1
-            return bool(json.loads(out[start:end])[key])
+            return json.loads(out[start:end])[key]
         except (ValueError, KeyError, json.JSONDecodeError):
             log.warning("LLM 응답 해석 실패: %r", out[:80])
             return None

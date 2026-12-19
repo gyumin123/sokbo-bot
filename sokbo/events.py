@@ -1,10 +1,13 @@
 """같은 사건 묶기. 제목의 글자 2-gram 유사도와 숫자 일치로 판단한다 (지침 4장 1·2항)."""
 
 import json
+import logging
 import re
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+
+log = logging.getLogger("sokbo.events")
 
 _NON_WORD = re.compile(r"[^0-9A-Za-z가-힣%.]+")
 _NUMBER = re.compile(r"\d+(?:[.,]\d+)*")
@@ -72,11 +75,12 @@ CREATE TABLE IF NOT EXISTS events (
 
 class EventStore:
     def __init__(self, db: sqlite3.Connection, threshold: float = 0.4, window_hours: float = 6,
-                 llm=None, llm_low: float = 0.15, llm_candidates: int = 2):
+                 llm=None, llm_low: float = 0.15, llm_candidates: int = 2, llm_recent: int = 60):
         self.db = db
         self.llm = llm            # 선택: LLMClient. 애매한 구간에서만 묻는다
         self.llm_low = llm_low    # 이 점수 이상 ~ threshold 미만이 "애매한 구간"
         self.llm_candidates = llm_candidates
+        self.llm_recent = llm_recent  # 이미 보낸 소식인지 물을 때 보여 줄 최근 사건 수
         self.db.executescript(SCHEMA)
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(events)")}
         if "category" not in cols:  # 이전 버전 DB에 분야 칸 추가
@@ -107,12 +111,24 @@ class EventStore:
         scored.sort(key=lambda x: x[0], reverse=True)
         if scored and scored[0][0] >= self.threshold:
             return scored[0][1], scored[0][0]
+        if self.llm is not None and not followup:
+            return self._find_already_sent(core, [ev for _, ev in scored])
         # 규칙으로는 애매한 후보만 LLM에게 묻는다 (상위 몇 개만, 크레딧 절약)
         if self.llm is not None:
             for s, ev in [x for x in scored if x[0] >= self.llm_low][: self.llm_candidates]:
                 if self.llm.same_event(core, ev.sent_cores[0]) is True:
                     return ev, s
         return None, (scored[0][0] if scored else 0.0)
+
+    def _find_already_sent(self, core: str, events: list[Event]) -> tuple[Event | None, float]:
+        """글자가 달라도 같은 소식이면 찾는다. 최근 보낸 제목 전체를 LLM에게 한 번에 보여 준다."""
+        events = sorted(events, key=lambda e: e.id)[-self.llm_recent:]
+        if events:
+            n = self.llm.already_sent(core, [" / ".join(e.sent_cores) for e in events])
+            if n:
+                log.info("AI 판단: 이미 보낸 소식이라 안 보냄: %s (보낸 속보: %s)", core, events[n - 1].first_title)
+                return events[n - 1], 1.0
+        return None, 0.0
 
     def create(self, core: str, source: str, link: str, published: datetime, now: datetime,
                category: str = "") -> Event:
