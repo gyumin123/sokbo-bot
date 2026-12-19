@@ -277,6 +277,7 @@ class TelegramSender:
         self.recent: deque[Message] = deque(maxlen=3)
         self.journal = journal    # 선택: 채팅마다 보냈는지·왜 걸렀는지 기록 (/why, 요약)
         self.delivery = delivery  # 선택: 방해 금지 대기열·요약 기록 (sokbo.delivery.Delivery)
+        self.outbox = None        # 선택: outbox.log 경로 (업데이트 전 발송분을 요약에 채울 때)
 
     @property
     def chat_id(self) -> str:  # 예전 코드·테스트 호환 (첫 번째 채팅)
@@ -374,7 +375,7 @@ class TelegramSender:
                 continue
             if not self.delivery.mark_digest(cid, f"{now:%Y-%m-%d %H}"):
                 continue
-            text = dl.build_digest(self.journal, cid, now)
+            text = dl.build_digest(self.journal, cid, now, outbox=self.outbox)
             if text:
                 for part in dl.chunk(text, []):
                     self._try_send(cid, part)
@@ -559,7 +560,7 @@ class Responder:
         if a in ("지금", "now", "보기"):
             if self.journal is None:
                 return "판단 기록이 꺼져 있어 요약을 만들 수 없어요.", None
-            text = dl.build_digest(self.journal, chat_id)
+            text = dl.build_digest(self.journal, chat_id, outbox=self.outbox)
             return (text or f"지난 {dl.DIGEST_HOURS_BACK}시간 동안 이 채팅으로 보낸 속보가 없어요."), None
         v = dl.parse_digest(a)
         if v is None:
