@@ -7,21 +7,13 @@ import sqlite3
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
+from . import guard
+
 log = logging.getLogger("sokbo.events")
 
 _NON_WORD = re.compile(r"[^0-9A-Za-z가-힣%.]+")
 _NUMBER = re.compile(r"\d+(?:[.,]\d+)*")
 _NUMBER_UNIT = re.compile(r"\d+(?:[.,]\d+)*[가-힣%]?")
-
-_INDEXES = ("코스피", "코스닥")
-_CLOSE = re.compile(r"마감|마쳤|마쳐|마친")
-
-
-def closed_indexes(title: str) -> set[str]:
-    """마감 수치를 전한 지수. '코스닥, 0.47% 오른 746.92에 마감' → {'코스닥'}. 마감 소식이 아니면 빈 집합."""
-    if not (_CLOSE.search(title) and _NUMBER.search(title)):
-        return set()
-    return {i for i in _INDEXES if i in title}
 
 
 def bigrams(text: str) -> set[str]:
@@ -115,13 +107,15 @@ class EventStore:
         """같은 사건을 찾는다. 후속·정정 기사는 제목이 길어지므로 포함도(0.6 이상)로도 인정한다."""
         self.last_by_ai = False
         events = self.recent(now)
-        if not followup:
-            # 코스피와 코스닥 마감은 서로 다른 소식이다. 아직 마감을 안 보낸 지수가 있으면 새 소식으로 본다
-            sent = set().union(*(closed_indexes(c) for ev in events for c in ev.sent_cores))
-            if closed_indexes(core) - sent:
-                return None, 0.0
+        # 아직 마감을 안 보낸 증시가 있으면 새 소식으로 본다 (코스피와 코스닥 마감은 다른 소식)
+        if not followup and guard.unsent_close(core, [c for ev in events for c in ev.sent_cores]):
+            log.info("가드레일: 새 마감 소식이라 보냄: %s", core)
+            return None, 0.0
         scored = []
         for ev in events:
+            # 지역·인물·회차·증시가 분명히 다르면 같은 사건으로 묶지 않는다
+            if all(guard.different(core, c) for c in ev.sent_cores):
+                continue
             s = ev.best_match(core)
             if followup:
                 s = max(s, max((containment(core, c) for c in ev.sent_cores), default=0.0) * self.threshold / 0.6)
