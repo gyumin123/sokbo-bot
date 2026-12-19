@@ -87,6 +87,7 @@ class EventStore:
             self.db.execute("ALTER TABLE events ADD COLUMN category TEXT DEFAULT ''")
             self.db.commit()
         self.threshold = threshold
+        self.last_by_ai = False   # 마지막 find가 AI 판단으로 찾았는지 (/why 설명용)
         self.window = timedelta(hours=window_hours)
 
     def _row(self, r) -> Event:
@@ -102,6 +103,7 @@ class EventStore:
 
     def find(self, core: str, now: datetime, followup: bool = False) -> tuple[Event | None, float]:
         """같은 사건을 찾는다. 후속·정정 기사는 제목이 길어지므로 포함도(0.6 이상)로도 인정한다."""
+        self.last_by_ai = False
         scored = []
         for ev in self.recent(now):
             s = ev.best_match(core)
@@ -117,6 +119,7 @@ class EventStore:
         if self.llm is not None:
             for s, ev in [x for x in scored if x[0] >= self.llm_low][: self.llm_candidates]:
                 if self.llm.same_event(core, ev.sent_cores[0]) is True:
+                    self.last_by_ai = True
                     return ev, s
         return None, (scored[0][0] if scored else 0.0)
 
@@ -127,6 +130,7 @@ class EventStore:
             n = self.llm.already_sent(core, [" / ".join(e.sent_cores) for e in events])
             if n:
                 log.info("AI 판단: 이미 보낸 소식이라 안 보냄: %s (보낸 속보: %s)", core, events[n - 1].first_title)
+                self.last_by_ai = True
                 return events[n - 1], 1.0
         return None, 0.0
 

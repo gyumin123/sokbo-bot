@@ -33,7 +33,7 @@ class FakeAPI:
     def __init__(self, errors=None):
         self.sent, self.answered, self.edited, self.errors = [], [], [], dict(errors or {})
 
-    def send_message(self, chat_id, text, reply_markup=None):
+    def send_message(self, chat_id, text, reply_markup=None, reply_to=None):
         err = self.errors.pop(str(chat_id), None)
         if err:
             raise err

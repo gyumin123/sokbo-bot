@@ -221,7 +221,7 @@ class Responder:
             return skill(*[card(m) for m in items[:3]])
         said = re.sub(r"^(?:@\S+\s*)+", "", content.strip())
         intent = parse_intent(said, self.llm) if said else None
-        if intent:
+        if intent and intent[0] in ("add", "remove"):  # 관심 키워드는 아직 텔레그램에서만
             return self.mute_reply(room, *intent)
         return skill(text(HELP_TEXT))
 

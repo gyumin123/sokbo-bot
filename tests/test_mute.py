@@ -124,10 +124,11 @@ class TelegramMuteTest(unittest.TestCase):
         lis.handle({"update_id": 3, "message": {"chat": {"id": -7, "type": "group"},
                                                 "text": "@sokbo_bot 이스라엘 소식 그만"}})
         self.assertEqual(MuteList(p).get("tg:5"), ["트럼프"])
-        self.assertEqual(MuteList(p).get("tg:-7"), ["이스라엘"])
+        # 그룹에서 봇을 안 불러도 분명한 요청은 규칙으로 알아듣는다 (AI는 부를 때만)
+        self.assertEqual(MuteList(p).get("tg:-7"), ["트럼프", "이스라엘"])
         lis.handle({"update_id": 4, "callback_query": {"id": "q", "data": "unmute:0",
                                                        "message": {"chat": {"id": -7}, "message_id": 9}}})
-        self.assertEqual(MuteList(p).get("tg:-7"), [])
+        self.assertEqual(MuteList(p).get("tg:-7"), ["이스라엘"])
         self.assertIn("다시 보내", api.edited[-1][2])
 
 
