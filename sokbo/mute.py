@@ -18,7 +18,8 @@ log = logging.getLogger("sokbo.mute")
 PREF_KEY = "mute:"      # room_prefs.json 키 앞에 붙인다 (예: mute:tg:12345, mute:<카카오 방 키>)
 WATCH_KEY = "watch:"    # 관심 키워드 (꼭 받을 주제). 같은 파일에 watch:tg:12345 로 저장
 KEYWORD_MAX = 20        # 키워드 하나의 최대 글자 수
-LIST_MAX = 50           # 채팅 하나에 저장할 최대 키워드 수
+LIST_MAX = 50
+INTENT_MAX = 10         # 말로 한 번에 넣고 뺄 수 있는 키워드 수           # 채팅 하나에 저장할 최대 키워드 수
 
 TOPIC_PROMPT = (
     "사용자가 받지 않기로 한 주제(키워드) 목록과 뉴스 속보 제목이 주어진다. "
@@ -37,6 +38,7 @@ INTENT_PROMPT = (
     "- watch: 특정 주제의 속보는 분야 설정과 상관없이 꼭 받겠다는 말 (예: '삼성전자 소식은 꼭 알려줘')\n"
     "- unwatch: 꼭 받기로 한 관심 주제를 풀겠다는 말 (예: '삼성전자 관심 해제', '삼성전자는 꼭 안 보내도 돼')\n"
     "- none: 그 밖의 말\n"
+    "여러 개를 쉼표로 늘어놓으면 모두 keywords에 넣는다 (예: 'ai, 삼성전자, 손흥민 관심키워드로' → watch, 세 개). "
     "keywords에는 기사 제목에 그대로 나올 짧은 명사(사람·단체·지명·사건 이름)를 넣는다. "
     "'소식', '뉴스', '관련', '속보' 같은 말은 빼라.\n"
     '반드시 JSON 한 줄로만 답하라: {"action": "add", "keywords": ["키워드"]}'
@@ -49,6 +51,11 @@ _ADD_RE = re.compile(r"^(?:이제\s*)?(.+?)" + _NOUN_TAIL + _PARTICLE +
                      r"(?:그만|빼|제외|차단|거르|걸러|싫|안\s*받|받지\s*않|받지\s*마|안\s*보내|보내지\s*마|안\s*봐|보기\s*싫)")
 _WATCH_RE = re.compile(r"^(?:이제\s*)?(.+?)" + _NOUN_TAIL + _PARTICLE +
                        r"\s*(?:꼭|반드시|무조건|항상|빠짐없이)\s*(?:알려|보내|받|챙겨)")
+# "ai, 삼성전자, 손흥민 관심키워드로", "삼성전자 관심 등록", "관심 키워드 추가 ai, 삼성전자"
+_WATCH2_RE = re.compile(r"^(.+?)" + _NOUN_TAIL + _PARTICLE +
+                        r"\s*관심\s*(?:키워드|주제|목록)?\s*(?:로|으로|에)?\s*(?:등록|추가|넣|해|설정|$)")
+_WATCH3_RE = re.compile(r"^관심\s*(?:키워드|주제)?\s*(?:추가|등록)\s*[:：]?\s*(.+)$")
+_ADD2_RE = re.compile(r"^(?:제외|받지\s*않을)\s*(?:키워드|주제)?\s*(?:추가|등록)\s*[:：]?\s*(.+)$")
 _UNWATCH_RE = re.compile(r"^(.+?)" + _NOUN_TAIL + _PARTICLE + r"\s*(?:관심\s*(?:해제|취소|끄|빼)|꼭\s*안\s*(?:보내|알려))")
 _REMOVE_RE = re.compile(r"^(?:이제\s*)?(.+?)" + _NOUN_TAIL + _PARTICLE +
                         r"\s*(?:다시\s*(?:받|보내|알려|보여)|제외\s*(?:해제|풀|취소|빼)|차단\s*(?:해제|풀))")
@@ -85,11 +92,12 @@ def literal_hit(title: str, keywords: list[str]) -> str | None:
 def rule_intent(text: str) -> tuple[str, list[str]] | None:
     """LLM 없이 쓰는 문장 규칙. ('add'|'remove', [키워드]) 또는 None."""
     s = text.strip().rstrip(".!?~ ")
-    for action, rx in (("unwatch", _UNWATCH_RE), ("watch", _WATCH_RE), ("remove", _REMOVE_RE), ("add", _ADD_RE)):
+    for action, rx in (("unwatch", _UNWATCH_RE), ("watch", _WATCH3_RE), ("add", _ADD2_RE), ("watch", _WATCH_RE),
+                       ("watch", _WATCH2_RE), ("remove", _REMOVE_RE), ("add", _ADD_RE)):
         m = rx.match(s)
         if m:
             kws = parse_keywords(m.group(1))
-            if kws and len(kws) <= 5:
+            if kws and len(kws) <= INTENT_MAX:
                 return action, kws
     return None
 
@@ -106,7 +114,7 @@ def parse_intent(text: str, llm=None) -> tuple[str, list[str]] | None:
                 if action == "none":
                     return None
                 if action in ("add", "remove", "watch", "unwatch") and kws:
-                    return action, kws[:5]
+                    return action, kws[:INTENT_MAX]
             except (ValueError, AttributeError, json.JSONDecodeError):
                 log.warning("LLM 제외 요청 해석 실패: %r", out[:80])
     return rule_intent(text)

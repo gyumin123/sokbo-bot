@@ -291,6 +291,22 @@ class WatchTest(unittest.TestCase):
         self.assertEqual(len(self.api.sent), 1)
         self.assertTrue(self.api.sent[0][1].startswith("⭐ [속보] 삼성전자"))
 
+    def test_many_keywords_at_once(self):
+        r, p = self.r, self.prefs
+        r.on_text(111, "/watch ai, 삼성전자, 손흥민")
+        self.assertEqual(p.get("watch:tg:111"), ["ai", "삼성전자", "손흥민"])
+        r.on_text(111, "/unwatch ai, 손흥민")
+        self.assertEqual(p.get("watch:tg:111"), ["삼성전자"])
+        r.on_text(111, "/exclude 로또, 연금복권, 코인")
+        r.on_text(111, "/include 로또, 코인")
+        self.assertEqual(p.get("mute:tg:111"), ["연금복권"])
+        r.on_text(111, "ai, 엔비디아, 손흥민 관심키워드로", free_text=True)
+        self.assertEqual(p.get("watch:tg:111"), ["삼성전자", "ai", "엔비디아", "손흥민"])
+        r.on_text(111, "제외 키워드 추가: 이스라엘, 가자", free_text=True)
+        self.assertEqual(p.get("mute:tg:111"), ["연금복권", "이스라엘", "가자"])
+        r.on_text(111, "이스라엘, 가자 다시 받을래", free_text=True)
+        self.assertEqual(p.get("mute:tg:111"), ["연금복권"])
+
     def test_spoken_watch_and_unwatch(self):
         self.assertEqual(rule_intent("삼성전자 소식은 꼭 알려줘"), ("watch", ["삼성전자"]))
         self.assertEqual(rule_intent("삼성전자 관심 해제"), ("unwatch", ["삼성전자"]))

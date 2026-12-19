@@ -107,6 +107,7 @@ ROUTE_PROMPT = (
     "- digest: 아침·저녁 요약. arg는 '8 20' 같은 시각, '지금'(바로 요약 보기), '끄기' 또는 빈 값\n"
     "- feedback: 모인 오판 신고 보기\n"
     "- none: 그 밖의 말 (잡담, 봇과 상관없는 말)\n"
+    "여러 키워드를 늘어놓으면 모두 arg에 쉼표로 넣는다 (예: 'ai, 삼성전자, 손흥민 관심키워드로' → watch, 'ai, 삼성전자, 손흥민'). "
     "키워드는 기사 제목에 그대로 나올 짧은 명사만 쓰고 '소식', '뉴스', '속보' 같은 말은 빼라. "
     "여러 개면 쉼표로 잇는다.\n"
     '반드시 JSON 한 줄로만 답하라: {"action": "recent", "arg": ""}'
@@ -698,7 +699,7 @@ class Responder:
             return self.unmute(chat_id, parse_keywords(arg))
         if cmd in ("exclude", "mute") or (not cmd and re.match(r"제외(\s|$)", text)):
             if not cmd:
-                arg = text[2:]
+                arg = re.sub(r"^\s*(키워드|주제)?\s*(추가|등록)?\s*[:：]?", "", text[2:])
             if arg.strip() in ("목록", "보기", "리스트"):
                 return self.mute_view(chat_id)
             return self.mute(chat_id, parse_keywords(arg))
