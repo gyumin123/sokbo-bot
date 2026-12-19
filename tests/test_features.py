@@ -107,6 +107,20 @@ class RouteTest(unittest.TestCase):
         self.assertTrue(text.startswith("[속보] 옛 소식 둘"))
         self.assertIn("업데이트 전 발송 기록", text)
 
+    def test_digest_falls_back_to_outbox(self):
+        from sokbo.senders import FileSender
+        path = Path(tempfile.mkdtemp()) / "outbox.log"
+        FileSender(path).send(msg("국회 예산안 통과", published=datetime.now().astimezone()))
+        FileSender(path).send(msg("국회 예산안 통과…총 700조원", kind="followup", label="[후속]"))
+        FileSender(path).send(msg("서울 대설특보 발령"))
+        text, _ = Responder(journal=self.journal, outbox=path).on_text(111, "/digest 지금")
+        self.assertIn("2건", text)
+        self.assertIn("후속 1건: 국회 예산안 통과…총 700조원", text)
+        self.assertIn("업데이트 전 발송분", text)
+        feed(self.store, self.pipe, self.sender, art("[속보] 업데이트 뒤 소식"))  # 기록이 생긴 뒤 발송분은 기록에서
+        text, _ = Responder(journal=self.journal, outbox=path).on_text(111, "/digest 지금")
+        self.assertIn("업데이트 뒤 소식", text)
+
     def test_group_mention(self):
         feed(self.store, self.pipe, self.sender, art("[속보] 첫 소식 발표"))
         api = FakeAPI()
