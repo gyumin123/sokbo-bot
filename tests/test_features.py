@@ -114,8 +114,11 @@ class RouteTest(unittest.TestCase):
         FileSender(path).send(msg("국회 예산안 통과…총 700조원", kind="followup", label="[후속]"))
         FileSender(path).send(msg("서울 대설특보 발령"))
         text, _ = Responder(journal=self.journal, outbox=path).on_text(111, "/digest 지금")
-        self.assertIn("2건", text)
-        self.assertIn("후속 1건: 국회 예산안 통과…총 700조원", text)
+        self.assertIn("지금까지 속보 요약", text)
+        self.assertIn("소식 2개 · 속보 3건", text)
+        self.assertIn("국회 예산안 통과</a> (연합뉴스", text)
+        self.assertIn("외 1건", text)
+        self.assertIn('<a href="https://www.yna.co.kr/view/AKR1">', text)
         self.assertIn("업데이트 전 발송분", text)
         feed(self.store, self.pipe, self.sender, art("[속보] 업데이트 뒤 소식"))  # 기록이 생긴 뒤 발송분은 기록에서
         text, _ = Responder(journal=self.journal, outbox=path).on_text(111, "/digest 지금")
@@ -302,6 +305,35 @@ class WatchTest(unittest.TestCase):
         self.assertIsNone(self.prefs.get("watch:tg:111"))
 
 
+class DigestGroupTest(unittest.TestCase):
+    def test_same_briefing_grouped_by_rule(self):
+        items = [{"core": c} for c in ('靑, 한미 회담 후 "골프 가능성 없다고 봐"', '靑, 한미회담 후"안보 현안 본격 논의"',
+                                      '靑 "한미회담서 전작권 논의…성과"', '"1명 사망" 11년 만에 메르스 확진자 발생')]
+        self.assertEqual(dl.group_topics(items), [[0, 1, 2], [3]])
+
+    def test_llm_grouping_and_bad_answer(self):
+        class LLM:
+            def __init__(self, out):
+                self.out = out
+
+            def chat(self, system, user, max_tokens=20):
+                return self.out
+        items = [{"core": c} for c in ("가", "나", "다")]
+        self.assertEqual(dl.group_topics(items, LLM('{"groups": [[1, 3], [2]]}')), [[0, 2], [1]])
+        self.assertEqual(dl.group_topics(items, LLM('{"groups": [[1]]}')), [[0], [1], [2]])  # 빠진 번호 → 규칙
+
+    def test_html_mode_and_escape(self):
+        from sokbo.telegram_bot import HTML, TelegramAPI
+        bodies = []
+        api = TelegramAPI("t")
+        api.call = lambda method, body=None, timeout=10: bodies.append(body)
+        api.send_message(1, HTML("<b>x</b>"))
+        api.send_message(1, "<b>x</b>")
+        self.assertEqual(bodies[0]["parse_mode"], "HTML")
+        self.assertNotIn("parse_mode", bodies[1])
+        self.assertTrue(bodies[0]["disable_web_page_preview"])
+
+
 class QuietDigestTest(unittest.TestCase):
     def setUp(self):
         os.environ.pop("SOKBO_CATEGORIES", None)
@@ -346,8 +378,10 @@ class QuietDigestTest(unittest.TestCase):
         self.sender.tick(now)
         text = self.api.sent[-1][1]
         self.assertIn("속보 요약", text)
-        self.assertIn("2건", text)
-        self.assertIn("후속 1건", text)
+        self.assertNotIn("지금까지", text)
+        self.assertIn("소식 2개 · 속보 3건", text)
+        self.assertIn("외 1건", text)
+        self.assertIn("<a href=", text)
         self.sender.tick(now)
         self.assertEqual(len(self.api.sent), n + 1)  # 같은 시각에 한 번만
         self.assertIn("속보 요약", self.r.on_text(111, "/digest 지금")[0])
