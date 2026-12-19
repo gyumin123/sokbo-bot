@@ -116,6 +116,10 @@ WHY_HOURS = 24
 PICK_HINT = "누르면 켜고 끌 수 있어요. [긴급]과 분야를 알 수 없는 속보는 항상 보내요."
 
 
+class HTML(str):
+    """텔레그램 HTML 서식으로 보낼 글 (요약의 제목 링크 등)."""
+
+
 class TelegramError(RuntimeError):
     def __init__(self, method: str, code: int, description: str, parameters: dict | None = None):
         super().__init__(f"텔레그램 API 실패 {method} ({code}): {description}")
@@ -147,6 +151,8 @@ class TelegramAPI:
 
     def send_message(self, chat_id, text: str, reply_markup: dict | None = None, reply_to: int | None = None) -> dict:
         body = {"chat_id": chat_id, "text": text[:TEXT_MAX], "disable_web_page_preview": True}
+        if isinstance(text, HTML):
+            body["parse_mode"] = "HTML"
         if reply_to:  # 어떤 말에 대한 답인지 보이게 (원래 말이 지워졌어도 보내지게 한다)
             body["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
         if reply_markup:
@@ -375,10 +381,10 @@ class TelegramSender:
                 continue
             if not self.delivery.mark_digest(cid, f"{now:%Y-%m-%d %H}"):
                 continue
-            text = dl.build_digest(self.journal, cid, now, outbox=self.outbox)
+            text = dl.build_digest(self.journal, cid, now, outbox=self.outbox, llm=self.mute_filter.llm)
             if text:
-                for part in dl.chunk(text, []):
-                    self._try_send(cid, part)
+                for part in dl.chunk_lines(text):
+                    self._try_send(cid, HTML(part))
 
     def _try_send(self, cid, text: str) -> None:
         try:
@@ -560,7 +566,9 @@ class Responder:
         if a in ("지금", "now", "보기"):
             if self.journal is None:
                 return "판단 기록이 꺼져 있어 요약을 만들 수 없어요.", None
-            text = dl.build_digest(self.journal, chat_id, outbox=self.outbox)
+            text = dl.build_digest(self.journal, chat_id, outbox=self.outbox, llm=self.llm, on_demand=True)
+            if text:
+                return HTML(dl.chunk_lines(text)[0]), None
             return (text or f"지난 {dl.DIGEST_HOURS_BACK}시간 동안 이 채팅으로 보낸 속보가 없어요."), None
         v = dl.parse_digest(a)
         if v is None:

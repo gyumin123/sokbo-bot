@@ -8,6 +8,8 @@
 시각은 한국 시간(Asia/Seoul)으로 본다.
 """
 
+import html
+import json
 import os
 import re
 import sqlite3
@@ -149,10 +151,16 @@ def chunk(header: str, items: list[str], limit: int = 4000) -> list[str]:
 
 _OUTBOX_HEAD = re.compile(r"^=== (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) \((\w+)[^)]*\)\s*$", re.M)
 
+GROUP_PROMPT = (
+    "번호가 붙은 뉴스 속보 제목 목록이 주어진다. 같은 사건·같은 발표·같은 회담·같은 브리핑에서 나온 소식끼리 묶어라. "
+    "주제만 비슷한 다른 사건은 묶지 마라. 모든 번호가 정확히 한 묶음에 들어가야 한다. "
+    '반드시 JSON 한 줄로만 답하라: {"groups": [[1, 3], [2], [4, 5]]}'
+)
+
 
 def outbox_rows(path, since: datetime, until: datetime | None = None) -> list[tuple]:
     """outbox.log(모든 채널 공통 발송 기록)에서 since~until 사이 발송분을
-    (event_id, core, source, published, detail) 꼴로. 판단 기록이 생기기 전(업데이트 전) 발송분을 채우는 데 쓴다."""
+    (event_id, core, source, published, detail, link) 꼴로. 판단 기록이 생기기 전(업데이트 전) 발송분을 채우는 데 쓴다."""
     try:
         with open(path, encoding="utf-8") as f:
             f.seek(0, 2)
@@ -171,8 +179,8 @@ def outbox_rows(path, since: datetime, until: datetime | None = None) -> list[tu
             continue
         m = re.match(r"^(\[[^\]]+\])\s*(.*)$", body[0])
         label, core = (m.group(1), m.group(2)) if m else ("[속보]", body[0])
-        fields = dict(re.match(r"^- (출처|시각): (.*)$", ln).groups() for ln in body[1:]
-                      if re.match(r"^- (출처|시각): ", ln))
+        fields = dict(re.match(r"^- (출처|시각|링크): (.*)$", ln).groups() for ln in body[1:]
+                      if re.match(r"^- (출처|시각|링크): ", ln))
         source = re.sub(r" 외 \d+곳$", "", fields.get("출처", ""))
         try:
             published = datetime.strptime(fields.get("시각", ""), "%Y-%m-%d %H:%M").replace(tzinfo=KST).isoformat()
@@ -187,19 +195,63 @@ def outbox_rows(path, since: datetime, until: datetime | None = None) -> list[tu
         if not event:
             cores.append(core)
             event = -len(cores)
-        rows.append((event, core, source, published, label))
+        rows.append((event, core, source, published, label, fields.get("링크", "")))
     return rows
 
 
+def _head_key(core: str) -> str:
+    """제목 앞 다섯 글자 (띄어쓰기·문장부호 뺌). '靑, 한미회담 후 "…"' 같은 같은 브리핑 묶기용."""
+    return re.sub(r"[^0-9A-Za-z가-힣一-鿿]", "", core)[:5]
+
+
+def group_topics(items: list[dict], llm=None) -> list[list[int]]:
+    """같은 소식 묶음(번호 목록들). AI가 있으면 AI가, 없거나 실패하면 제목 앞부분·유사도로 묶는다."""
+    n = len(items)
+    if llm is not None and n > 1:
+        lines = "\n".join(f"{i + 1}: {it['core']}" for i, it in enumerate(items))
+        out = llm.chat(GROUP_PROMPT, lines, max_tokens=800)
+        try:
+            groups = json.loads(out[out.index("{"):out.rindex("}") + 1])["groups"]
+            flat = sorted(int(x) for g in groups for x in g)
+            if flat == list(range(1, n + 1)):
+                return [[int(x) - 1 for x in g] for g in groups if g]
+        except (TypeError, ValueError, KeyError, AttributeError, json.JSONDecodeError):
+            pass
+    from .events import similarity
+    groups: list[list[int]] = []
+    for i, it in enumerate(items):
+        key = _head_key(it["core"])
+        for g in groups:
+            first = items[g[0]]["core"]
+            if (len(key) == 5 and key == _head_key(first)) or similarity(it["core"], first) >= 0.3:
+                g.append(i)
+                break
+        else:
+            groups.append([i])
+    return groups
+
+
+def chunk_lines(text: str, limit: int = 4000) -> list[str]:
+    """줄 단위로 나눠 한 통 길이를 넘지 않게 (HTML 태그가 줄 중간에서 끊기지 않게)."""
+    out, cur = [], ""
+    for line in text.split("\n"):
+        if cur and len(cur) + len(line) + 1 > limit:
+            out.append(cur)
+            cur = "(이어서)"
+        cur = f"{cur}\n{line}" if cur else line
+    out.append(cur)
+    return out
+
+
 def build_digest(journal, chat_id, now: datetime | None = None, hours: float = DIGEST_HOURS_BACK,
-                 outbox=None) -> str | None:
-    """이 채팅에 지난 hours시간 동안 보낸 속보를 사건별 한 줄로. 없으면 None.
+                 outbox=None, llm=None, on_demand: bool = False) -> str | None:
+    """이 채팅에 지난 hours시간 동안 보낸 속보를 소식 묶음별 한 줄로 (텔레그램 HTML: 제목을 누르면 기사). 없으면 None.
     판단 기록이 시작되기 전 구간은 outbox.log로 채운다 (그 부분은 채팅별 분야·제외 설정과 다를 수 있음)."""
     now = kst(now)
     start = now - timedelta(hours=hours)
     with journal.lock:
         rows = journal.db.execute(
-            "SELECT event_id, core, source, published, detail FROM decisions"
+            "SELECT event_id, core, source, published, detail, link FROM decisions"
             " WHERE chat_id=? AND verdict='sent' AND at >= ? ORDER BY id", (str(chat_id), start.isoformat())).fetchall()
         first = journal.db.execute("SELECT MIN(at) FROM decisions WHERE chat_id != ''").fetchone()[0]
     old = []
@@ -211,21 +263,30 @@ def build_digest(journal, chat_id, now: datetime | None = None, hours: float = D
     if not rows:
         return None
     events: dict = {}
-    for event_id, core, source, published, detail in rows:
+    for event_id, core, source, published, detail, link in rows:
         key = event_id or core
         e = events.setdefault(key, {"core": core, "source": source, "published": published,
-                                    "label": detail, "more": []})
+                                    "label": detail, "link": link, "more": 0})
         if e["core"] != core:
-            e["more"].append(core)
+            e["more"] += 1
+    items = list(events.values())
     lines = []
-    for e in events.values():
-        t = datetime.fromisoformat(e["published"]).astimezone(KST) if e["published"] else None
-        star = "⭐ " if "관심" in (e["label"] or "") else ""
-        line = f"• {star}{e['core']} ({e['source']} {t:%H:%M})" if t else f"• {star}{e['core']}"
-        if e["more"]:
-            line += f"\n   └ 후속 {len(e['more'])}건: {e['more'][-1]}"
+    for g in group_topics(items, llm):
+        rep = items[g[0]]
+        others = len(g) - 1 + sum(items[i]["more"] for i in g)
+        t = datetime.fromisoformat(rep["published"]).astimezone(KST) if rep["published"] else None
+        star = "⭐ " if any("관심" in (items[i]["label"] or "") for i in g) else ""
+        title = html.escape(rep["core"])
+        if rep["link"].startswith(("https://", "http://")):
+            title = f'<a href="{html.escape(rep["link"], quote=True)}">{title}</a>'
+        line = f"• {star}{title}" + (f" ({html.escape(rep['source'])} {t:%H:%M})" if t else "")
+        if others:
+            line += f" 외 {others}건"
         lines.append(line)
-    when = "아침" if now.hour < 12 else "저녁"
-    head = f"🗞 {when} 속보 요약 ({now:%m/%d %H:%M} 기준 지난 {hours:g}시간, {len(lines)}건)"
+    if on_demand:
+        name = "지금까지 속보 요약"
+    else:
+        name = ("새벽" if now.hour < 4 else "아침" if now.hour < 12 else "낮" if now.hour < 17 else "저녁") + " 속보 요약"
+    head = f"🗞 <b>{name}</b> ({now:%m/%d %H:%M} 기준 지난 {hours:g}시간, 소식 {len(lines)}개 · 속보 {len(rows)}건)"
     tail = ["", "(업데이트 전 발송분은 공통 발송 기록으로 채워 이 채팅 설정과 다를 수 있어요)"] if old else []
     return "\n".join([head, ""] + lines + tail)
