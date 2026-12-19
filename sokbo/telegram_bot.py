@@ -237,6 +237,19 @@ def watch_status(keywords: list[str]) -> str:
             "이 주제의 속보는 분야를 꺼 두거나 제외 키워드와 겹쳐도 ⭐을 붙여 보내요. 누르면 풀어요.")
 
 
+def read_outbox(path, limit: int = 3) -> list[str]:
+    """outbox.log(모든 채널 공통 발송 기록)의 마지막 속보들, 최근 것부터."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 20000))
+            tail = f.read()
+    except OSError:
+        return []
+    blocks = re.split(r"^=== .*$", tail, flags=re.M)[1:]
+    return [b.strip() for b in blocks if b.strip()][::-1][:limit]
+
+
 def mute_status(keywords: list[str]) -> str:
     if not keywords:
         return ("받지 않을 키워드가 없어요.\n"
@@ -264,6 +277,7 @@ class TelegramSender:
         self.recent: deque[Message] = deque(maxlen=3)
         self.journal = journal    # 선택: 채팅마다 보냈는지·왜 걸렀는지 기록 (/why, 요약)
         self.delivery = delivery  # 선택: 방해 금지 대기열·요약 기록 (sokbo.delivery.Delivery)
+        self.outbox = None        # 선택: outbox.log 경로 (업데이트 전 발송분을 요약에 채울 때)
 
     @property
     def chat_id(self) -> str:  # 예전 코드·테스트 호환 (첫 번째 채팅)
@@ -361,7 +375,7 @@ class TelegramSender:
                 continue
             if not self.delivery.mark_digest(cid, f"{now:%Y-%m-%d %H}"):
                 continue
-            text = dl.build_digest(self.journal, cid, now)
+            text = dl.build_digest(self.journal, cid, now, outbox=self.outbox)
             if text:
                 for part in dl.chunk(text, []):
                     self._try_send(cid, part)
@@ -377,9 +391,10 @@ class Responder:
     """명령과 분야 버튼에 대한 답. 반환값은 (text, reply_markup) 또는 None."""
 
     def __init__(self, recent=lambda: [], prefs: RoomPrefs | None = None, chat_ids=lambda: [], llm=None,
-                 journal=None):
+                 journal=None, outbox=None):
         self.recent = recent
         self.journal = journal
+        self.outbox = outbox   # 선택: outbox.log 경로. 판단 기록이 생기기 전(업데이트 전)에 보낸 속보를 찾을 때 씀
         self.watches = MuteList(prefs, WATCH_KEY)
         self.prefs = prefs
         self.chat_ids = chat_ids
@@ -438,6 +453,10 @@ class Responder:
         items = self.journal.recent_rendered(chat_id) if self.journal is not None else []
         if not items:  # 판단 기록이 없으면(예전 버전) 메모리에 있는 것
             items = [m.render() for m in list(self.recent())[::-1][:3]]
+        if not items and self.outbox:
+            items = read_outbox(self.outbox)
+            if items:
+                return "\n\n".join(items) + "\n\n(업데이트 전 발송 기록이라 이 채팅의 분야·제외 설정과 다를 수 있어요)"
         if not items:
             return "아직 이 채팅으로 보낸 속보가 없어요. 새 속보가 나오면 바로 알려 드릴게요."
         return "\n\n".join(items)
@@ -541,7 +560,7 @@ class Responder:
         if a in ("지금", "now", "보기"):
             if self.journal is None:
                 return "판단 기록이 꺼져 있어 요약을 만들 수 없어요.", None
-            text = dl.build_digest(self.journal, chat_id)
+            text = dl.build_digest(self.journal, chat_id, outbox=self.outbox)
             return (text or f"지난 {dl.DIGEST_HOURS_BACK}시간 동안 이 채팅으로 보낸 속보가 없어요."), None
         v = dl.parse_digest(a)
         if v is None:

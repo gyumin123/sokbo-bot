@@ -74,7 +74,7 @@ def start_telegram_listener(senders, prefs=None, llm=None, journal=None) -> None
     if tg is None:  # feeds.json senders에 telegram이 없거나 채팅 ID가 없으면 답장도 켜지 않는다
         return
     UpdateListener(TelegramAPI(token), Responder(lambda: tg.recent, prefs, lambda: tg.chat_ids, llm=llm,
-                                                 journal=journal)).start()
+                                                 journal=journal, outbox=ROOT / "outbox.log")).start()
 
 
 def main() -> None:

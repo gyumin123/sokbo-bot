@@ -147,14 +147,67 @@ def chunk(header: str, items: list[str], limit: int = 4000) -> list[str]:
     return out
 
 
-def build_digest(journal, chat_id, now: datetime | None = None, hours: float = DIGEST_HOURS_BACK) -> str | None:
-    """이 채팅에 지난 hours시간 동안 보낸 속보를 사건별 한 줄로. 없으면 None."""
+_OUTBOX_HEAD = re.compile(r"^=== (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) \((\w+)[^)]*\)\s*$", re.M)
+
+
+def outbox_rows(path, since: datetime, until: datetime | None = None) -> list[tuple]:
+    """outbox.log(모든 채널 공통 발송 기록)에서 since~until 사이 발송분을
+    (event_id, core, source, published, detail) 꼴로. 판단 기록이 생기기 전(업데이트 전) 발송분을 채우는 데 쓴다."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 400_000))
+            text = f.read()
+    except (OSError, TypeError):
+        return []
+    heads = list(_OUTBOX_HEAD.finditer(text))
+    rows, cores = [], []
+    for i, h in enumerate(heads):
+        at = datetime.strptime(h.group(1), "%Y-%m-%d %H:%M:%S").replace(tzinfo=KST)
+        if at < since or (until and at >= until):
+            continue
+        body = text[h.end():heads[i + 1].start() if i + 1 < len(heads) else len(text)].strip().splitlines()
+        if not body:
+            continue
+        m = re.match(r"^(\[[^\]]+\])\s*(.*)$", body[0])
+        label, core = (m.group(1), m.group(2)) if m else ("[속보]", body[0])
+        fields = dict(re.match(r"^- (출처|시각): (.*)$", ln).groups() for ln in body[1:]
+                      if re.match(r"^- (출처|시각): ", ln))
+        source = re.sub(r" 외 \d+곳$", "", fields.get("출처", ""))
+        try:
+            published = datetime.strptime(fields.get("시각", ""), "%Y-%m-%d %H:%M").replace(tzinfo=KST).isoformat()
+        except ValueError:
+            published = None
+        event = 0
+        if h.group(2) != "breaking" and cores:  # 후속·정정은 가장 비슷한 앞 속보에 붙인다
+            from .events import similarity
+            best = max(range(len(cores)), key=lambda j: similarity(core, cores[j]))
+            if similarity(core, cores[best]) >= 0.2:
+                event = -(best + 1)
+        if not event:
+            cores.append(core)
+            event = -len(cores)
+        rows.append((event, core, source, published, label))
+    return rows
+
+
+def build_digest(journal, chat_id, now: datetime | None = None, hours: float = DIGEST_HOURS_BACK,
+                 outbox=None) -> str | None:
+    """이 채팅에 지난 hours시간 동안 보낸 속보를 사건별 한 줄로. 없으면 None.
+    판단 기록이 시작되기 전 구간은 outbox.log로 채운다 (그 부분은 채팅별 분야·제외 설정과 다를 수 있음)."""
     now = kst(now)
-    since = (now - timedelta(hours=hours)).isoformat()
+    start = now - timedelta(hours=hours)
     with journal.lock:
         rows = journal.db.execute(
             "SELECT event_id, core, source, published, detail FROM decisions"
-            " WHERE chat_id=? AND verdict='sent' AND at >= ? ORDER BY id", (str(chat_id), since)).fetchall()
+            " WHERE chat_id=? AND verdict='sent' AND at >= ? ORDER BY id", (str(chat_id), start.isoformat())).fetchall()
+        first = journal.db.execute("SELECT MIN(at) FROM decisions WHERE chat_id != ''").fetchone()[0]
+    old = []
+    if outbox:
+        began = datetime.fromisoformat(first) if first else now
+        if began > start:
+            old = outbox_rows(outbox, start, began)
+    rows = old + list(rows)
     if not rows:
         return None
     events: dict = {}
@@ -174,4 +227,5 @@ def build_digest(journal, chat_id, now: datetime | None = None, hours: float = D
         lines.append(line)
     when = "아침" if now.hour < 12 else "저녁"
     head = f"🗞 {when} 속보 요약 ({now:%m/%d %H:%M} 기준 지난 {hours:g}시간, {len(lines)}건)"
-    return "\n".join([head, ""] + lines)
+    tail = ["", "(업데이트 전 발송분은 공통 발송 기록으로 채워 이 채팅 설정과 다를 수 있어요)"] if old else []
+    return "\n".join([head, ""] + lines + tail)
