@@ -26,6 +26,16 @@ SAME_EVENT_PROMPT = (
     '반드시 JSON 한 줄로만 답하라: {"same": true} 또는 {"same": false}'
 )
 
+NEW_INFO_PROMPT = (
+    "이미 보낸 속보 제목들과, 같은 사건의 새 기사 제목이 주어진다. "
+    "새 제목에 이미 보낸 제목들에는 없는 중요한 새 사실이 있는지 판단하라. "
+    "새 사실의 예: 사망·부상 등 인원이나 금액·수치의 변화, 구속·해제·확정·수습 같은 상황 진전, "
+    "새로 밝혀진 원인·혐의, 새로운 발표·결정·대응. "
+    "새 사실이 아닌 예: 같은 내용을 말만 바꾸거나 순서를 바꾼 것, 이미 보낸 내용의 일부만 담은 것, "
+    "같은 수치를 다르게 표현한 것, 건물 층수·나이·성별·별명 같은 사소한 설명만 덧붙인 것. "
+    '반드시 JSON 한 줄로만 답하라: {"new": true} 또는 {"new": false}'
+)
+
 
 class LLMClient:
     def __init__(self, base_url: str, api_key: str, model: str, daily_limit: int = 300, timeout: float = 15.0):
@@ -85,12 +95,21 @@ class LLMClient:
             return None
 
     def same_event(self, a: str, b: str) -> bool | None:
-        out = self.chat(SAME_EVENT_PROMPT, f"제목1: {a}\n제목2: {b}")
+        return self._ask_bool(SAME_EVENT_PROMPT, f"제목1: {a}\n제목2: {b}", "same")
+
+    def has_new_info(self, core: str, sent: list[str]) -> bool | None:
+        """새 제목에 이미 보낸 제목들에 없는 새 사실이 있는지. 판단하지 못하면 None."""
+        lines = "\n".join(f"- {s}" for s in sent)
+        return self._ask_bool(NEW_INFO_PROMPT, f"이미 보낸 제목:\n{lines}\n\n새 제목: {core}", "new")
+
+    def _ask_bool(self, prompt: str, user: str, key: str) -> bool | None:
+        # 답은 짧지만, 생각 과정도 토큰으로 세는 모델은 한도가 작으면 빈 답을 준다
+        out = self.chat(prompt, user, max_tokens=300)
         if not out:
             return None
         try:
             start, end = out.index("{"), out.rindex("}") + 1
-            return bool(json.loads(out[start:end])["same"])
+            return bool(json.loads(out[start:end])[key])
         except (ValueError, KeyError, json.JSONDecodeError):
             log.warning("LLM 응답 해석 실패: %r", out[:80])
             return None

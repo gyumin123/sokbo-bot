@@ -135,6 +135,10 @@ class FakeLLM:
         self.calls += 1
         return self.answer
 
+    def has_new_info(self, core, sent):
+        self.calls += 1
+        return self.answer
+
 
 class LLMAssistTest(unittest.TestCase):
     A = "서울중앙지법 부장판사회의, 정족수 미달로 개의 대기"
@@ -176,6 +180,52 @@ class LLMAssistTest(unittest.TestCase):
         for k in ("LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL"):
             os.environ.pop(k, None)
         self.assertIsNone(LLMClient.from_env())
+
+
+class FollowupNewInfoTest(unittest.TestCase):
+    """2026-12-19 대전 숙박시설 화재에서 새 내용 없는 [후속]이 거듭 나간 문제."""
+    FIRST = '[속보] 소방 "대전 숙박시설 화재로 1명 심정지"'
+    MORE = '6층 규모 대전 숙박시설 불…소방 "1명 심정지·5명 중상"(종합)'
+    AGE = "대전 6층 숙박시설서 불…30대 여성 심정지·5명 중상(종합)"
+    SMOKE = "대전 숙박시설서 화재…1명 심정지 등 6명 중상, 25명 연기흡입(종합)"
+    REPEAT = '대전 6층 숙박시설 불…소방 "1명 심정지·5명 중상"(종합)'
+
+    def feed(self, llm, *titles):
+        p = Pipeline(EventStore(sqlite3.connect(":memory:"), llm=llm))
+        sent = []
+        for i, t in enumerate(titles):
+            now = NOW + timedelta(minutes=i)
+            sent += [(m.label, m.core) for m in p.process([art(t, f"언론사{i}", minutes_ago=0)], now)]
+        return sent
+
+    def test_repeat_not_sent_without_llm(self):
+        sent = self.feed(None, self.FIRST, self.MORE, self.AGE, self.SMOKE, self.REPEAT)
+        self.assertEqual([label for label, _ in sent], ["[속보]", "[후속]", "[후속]", "[후속]"])
+        self.assertNotIn("대전 6층 숙박시설 불", sent[-1][1])
+
+    def test_llm_failure_uses_rules(self):
+        sent = self.feed(FakeLLM(None), self.FIRST, self.MORE, self.AGE, self.REPEAT)
+        self.assertEqual(len(sent), 3)
+
+    def test_llm_decides_new_info(self):
+        self.assertEqual(len(self.feed(FakeLLM(False), self.FIRST, self.MORE)), 1)
+        self.assertEqual(len(self.feed(FakeLLM(True), self.FIRST, self.MORE, self.AGE)), 3)
+
+    def test_changed_number_is_new(self):
+        a = "[속보] 경기 화성시 배터리 공장 대형 화재로 작업자 3명 사망 소방당국 대응 2단계 발령"
+        b = "경기 화성시 배터리 공장 대형 화재로 작업자 4명 사망 소방당국 대응 2단계 발령(종합)"
+        self.assertEqual(len(self.feed(None, a, b)), 2)  # 글자는 거의 같아도 사망자 수가 바뀜
+        self.assertEqual(len(self.feed(None, a, b.replace("4명", "3명"))), 1)
+
+    def test_client_new_info(self):
+        from sokbo.llm import LLMClient
+        c = LLMClient("https://x/v1", "k", "m")
+        bodies = []
+        c._post = lambda body: bodies.append(body) or {"choices": [{"message": {"content": '{"new": false}'}}]}
+        self.assertIs(c.has_new_info("새 제목", ["보낸 1", "보낸 2"]), False)
+        self.assertIn("- 보낸 1\n- 보낸 2", bodies[0]["messages"][1]["content"])
+        c._post = lambda body: {"choices": [{"message": {"content": ""}}]}
+        self.assertIsNone(c.has_new_info("새 제목", ["보낸 1"]))
 
 
 class SenderTest(unittest.TestCase):

@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 
 _NON_WORD = re.compile(r"[^0-9A-Za-z가-힣%.]+")
 _NUMBER = re.compile(r"\d+(?:[.,]\d+)*")
+_NUMBER_UNIT = re.compile(r"\d+(?:[.,]\d+)*[가-힣%]?")
 
 
 def bigrams(text: str) -> set[str]:
@@ -48,6 +49,16 @@ class Event:
 
     def best_match(self, core: str) -> float:
         return max((similarity(core, c) for c in self.sent_cores), default=0.0)
+
+    def coverage(self, core: str) -> float:
+        """새 제목의 글자 중 지금까지 보낸 제목 전체에 이미 나온 비율 (1.0이면 전부 보낸 내용)."""
+        grams = bigrams(core)
+        return len(grams & set().union(*(bigrams(c) for c in self.sent_cores))) / len(grams)
+
+    def has_new_number(self, core: str) -> bool:
+        """보낸 제목에 없던 숫자가 있는지. '3명'과 '3층'은 다른 숫자로 본다."""
+        sent = set().union(*(_NUMBER_UNIT.findall(c) for c in self.sent_cores))
+        return not set(_NUMBER_UNIT.findall(core)) <= sent
 
 
 SCHEMA = """

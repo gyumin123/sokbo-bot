@@ -7,6 +7,7 @@
    - 처음 보는 사건: [속보] 새 메시지 (같은 주기에 들어온 다른 언론사는 "외 N곳"으로 합침)
    - 이미 보낸 사건 + 정정 말머리: [정정] 메시지
    - 이미 보낸 사건 + 후속 말머리(2보·종합·상보 등) + 새 내용: [후속] 메시지
+     (새 내용인지는 그 사건으로 보낸 제목 전체와 비교하고, LLM이 있으면 LLM이 판단한다)
    - 처음 보는 사건인데 (종합)·상보·정정만 붙은 기사: 보내지 않음
    - 그 밖에는 출처 수만 늘리고 보내지 않음
 """
@@ -24,6 +25,7 @@ DEFAULT_RULES = {
     "conditional_send": ["전문"],  # 단독·특종은 중요도를 자동 판단할 수 없어 기본은 끔
     "same_event_threshold": 0.3,   # 같은 사건으로 볼 제목 유사도 (실제 기사로 조정: 0.3)
     "new_content_threshold": 0.8,  # 이미 보낸 내용과 이 이상 비슷하면 새 내용이 없다고 본다
+    "covered_threshold": 0.9,      # 새 숫자가 없고 글자의 이 비율 이상이 이미 보낸 제목들에 있으면 새 내용이 없다고 본다
     "event_window_hours": 6,
 }
 
@@ -77,6 +79,16 @@ class Pipeline:
             return None
         return c, published
 
+    def has_new_info(self, ev, core: str) -> bool:
+        """후속 기사에 아직 보내지 않은 사실이 있는지. LLM이 답하지 못하면 글자·숫자 비교로 정한다."""
+        new_number = ev.has_new_number(core)
+        if not new_number and ev.best_match(core) >= self.rules["new_content_threshold"]:
+            return False
+        answer = self.events.llm.has_new_info(core, ev.sent_cores) if self.events.llm else None
+        if answer is not None:
+            return answer
+        return new_number or ev.coverage(core) < self.rules["covered_threshold"]
+
     def process(self, articles: list[Article], now: datetime | None = None) -> list[Message]:
         now = now or datetime.now().astimezone()
         accepted = []
@@ -113,7 +125,7 @@ class Pipeline:
                 messages.append(Message("correction", "[정정]", c.core, a.source, 0, published, a.link,
                                         previous=prev, event_id=ev.id, category=ev.category))
                 ev.sent_cores.append(c.core)
-            elif c.is_followup and new_content and ev.id not in pending:
+            elif c.is_followup and ev.id not in pending and self.has_new_info(ev, c.core):
                 messages.append(Message("followup", "[후속]", c.core, a.source, 0, published, a.link,
                                         event_id=ev.id, category=ev.category))
                 ev.sent_cores.append(c.core)

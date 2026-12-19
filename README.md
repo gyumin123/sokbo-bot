@@ -156,6 +156,7 @@ sudo systemctl restart sokbo-bot
 ## LLM 보조 판단 (선택)
 
 같은 사건인지 규칙 점수가 애매할 때(0.15~0.3)만 OpenAI 호환 API에 물어봅니다. `.env`에 `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`을 넣으면 켜지고,
+이미 보낸 사건의 후속 기사에 **새 사실이 있는지**도 물어보고, 없으면 [후속]을 보내지 않습니다.
 비어 있거나 API가 실패·한도 초과면 규칙만으로 판단합니다. 하루 호출 수는 `LLM_DAILY_LIMIT`(기본 300)로 제한합니다.
 
 ## 계속 실행하기
