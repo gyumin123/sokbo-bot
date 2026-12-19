@@ -72,8 +72,8 @@ HELP_TEXT = ("국내 언론사의 [속보]를 골라 이 채팅으로 바로 알
              "/feedback 모인 신고 보기. 최근 신고는 AI가 같은 소식인지 판단할 때 예시로 참고해요.\n\n"
              "같은 사건은 AI가 하나로 묶고, 새 사실이 있을 때만 [후속]으로 보내요. "
              "출처는 기사를 쓴 언론사, 시각은 기사 발행 시각이에요.\n"
-             "그룹에서는 /recent@봇이름 처럼 명령 뒤에 봇 이름을 붙이거나, 봇 메시지에 답장으로 말해 주세요. "
-             "(텔레그램 기본 설정상 그룹의 일반 대화는 봇에게 전달되지 않아요)")
+             "그룹에서는 /recent@봇이름 처럼 명령 뒤에 봇 이름을 붙여 주세요. 말로 하려면 봇이 그룹 관리자여야 해요 "
+             "(아니면 봇 메시지에 답장으로 말해 주세요).")
 # "너는 뭘 할 수 있어?", "기능 알려줘" 같은 말 → 도움말
 HELP_RE = re.compile(
     r"(뭘|뭐|무엇|어떤\s*것|어떤\s*걸|어떤걸|무슨\s*일)\S*\s*(을|를)?\s*(할|해\s*줄|해줄)\s*수"
@@ -85,7 +85,10 @@ _WHY_TAIL = r"\s*(?:속보|소식|기사|뉴스)?\s*(?:는|은|이|가|도)?\s*"
 WHY_RE = [re.compile(r"^(?P<kw>.+?)" + _WHY_TAIL + r"왜\s*(?:안|못)\s*(?:왔|와|오|보냈|보내|받|떴|떠)"),
           re.compile(r"^왜\s*(?P<kw>.+?)" + _WHY_TAIL + r"(?:안|못)\s*(?:왔|와|오|보냈|보내|받|떴|떠)")]
 RECENT_RE = re.compile(r"(최근|방금|아까|오늘|지금까지|마지막).{0,8}(속보|기사|소식|뉴스|보낸\s*거)"
+                       r".{0,6}(보여|알려|뭐|줘|있어|있나|왔)"
                        r"|(속보|기사|소식|뉴스).{0,4}(다시|또)\s*(보여|알려)")
+# 그룹에서 봇을 부르는 말 ("속보봇", "봇아", "봇,")
+CALL_RE = re.compile(r"^\s*(속보\s*봇|봇)\s*(아|야|님)?\s*[,!?~.]?\s+")
 ROUTE_ACTIONS = ("start", "help", "recent", "category", "exclude", "include", "watch", "unwatch",
                  "why", "quiet", "digest", "feedback")
 ROUTE_PROMPT = (
@@ -142,8 +145,10 @@ class TelegramAPI:
             raise TelegramError(method, r.get("error_code", 0), r.get("description", ""), r.get("parameters"))
         return r.get("result")
 
-    def send_message(self, chat_id, text: str, reply_markup: dict | None = None) -> dict:
+    def send_message(self, chat_id, text: str, reply_markup: dict | None = None, reply_to: int | None = None) -> dict:
         body = {"chat_id": chat_id, "text": text[:TEXT_MAX], "disable_web_page_preview": True}
+        if reply_to:  # 어떤 말에 대한 답인지 보이게 (원래 말이 지워졌어도 보내지게 한다)
+            body["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
         if reply_markup:
             body["reply_markup"] = reply_markup
         try:
@@ -437,7 +442,7 @@ class Responder:
             return "아직 이 채팅으로 보낸 속보가 없어요. 새 속보가 나오면 바로 알려 드릴게요."
         return "\n\n".join(items)
 
-    def route(self, text: str) -> tuple[str, str] | None:
+    def route(self, text: str, use_llm: bool = True) -> tuple[str, str] | None:
         """명령어 없이 한 말 → (명령, 인자). 분명한 말은 규칙으로, 나머지는 AI에게 묻는다.
         키워드 제외·관심처럼 규칙으로 못 잡은 말은 None (on_text가 이어서 살핀다)."""
         for r in WHY_RE:
@@ -460,7 +465,7 @@ class Responder:
             return "digest", " ".join(nums) if nums else ("지금" if re.search(r"(해|보여|줘|알려)", text) else "")
         if re.search(r"신고.{0,6}(목록|모아|보여|현황|몇)", text):
             return "feedback", ""
-        if self.llm is not None:
+        if self.llm is not None and use_llm:
             return self._llm_route(text)
         return None
 
@@ -644,8 +649,10 @@ class Responder:
                 f"서버의 .env 에 TELEGRAM_CHAT_ID={chat_id} 를 넣고 봇을 다시 시작하면 속보가 와요.\n"
                 "(여러 곳이면 쉼표로 이어 씁니다)")
 
-    def on_text(self, chat_id, text: str, free_text: bool = False) -> tuple[str, dict | None] | None:
-        """free_text: 명령이 아닌 말도 키워드 제외 요청인지 살펴볼지 (1:1 채팅, 그룹에서 봇을 부른 말)."""
+    def on_text(self, chat_id, text: str, free_text: bool = False,
+                use_llm: bool = True) -> tuple[str, dict | None] | None:
+        """free_text: 명령이 아닌 말도 무슨 기능을 원하는지 살펴볼지.
+        use_llm: 규칙으로 못 알아들은 말을 AI에게 물을지 (그룹에서 봇을 부르지 않은 말은 규칙만)."""
         text = text.strip()
         if not text:
             return None
@@ -689,7 +696,7 @@ class Responder:
         if cmd in ("feedback", "신고"):
             return self.feedback_view()
         if not cmd and free_text:
-            routed = self.route(text)
+            routed = self.route(text, use_llm)
             if routed:
                 return self.on_text(chat_id, "/" + " ".join(x for x in routed if x))
             intent = parse_intent(text)  # 규칙만 (AI에게는 route에서 이미 물었다)
@@ -756,20 +763,29 @@ class UpdateListener:
             return
         cid = m["chat"]["id"]
         text = m["text"]
-        free = m["chat"].get("type") == "private"
-        if not free:  # 그룹에서는 @봇이름 으로 부르거나 봇 메시지에 답장한 말만 살펴본다
+        called = m["chat"].get("type") == "private"
+        if not called:
+            # 그룹: @봇이름·"속보봇아"로 부르거나 봇 메시지에 답장한 말은 AI까지 써서 알아듣고,
+            # 그 밖의 말은 분명한 요청("최근 기사 보여줘", "손흥민 소식 그만")만 규칙으로 알아듣는다 (AI 비용·오작동 방지).
+            # 텔레그램 Group Privacy가 켜져 있으면 그룹의 일반 말은 아예 봇에게 오지 않는다 (README 참고).
             mention = f"@{self.username}".lower() if self.username else ""
             if mention and mention in text.lower():
                 text = re.sub(re.escape(mention), " ", text, flags=re.I).strip()
-                free = not text.startswith("/")
+                called = True
+            if CALL_RE.match(text):
+                text = CALL_RE.sub("", text, count=1).strip()
+                called = True
             reply_from = ((m.get("reply_to_message") or {}).get("from") or {}).get("id")
             if self.bot_id is not None and reply_from == self.bot_id:
-                free = True
-        r = self.responder.on_text(cid, text, free_text=free)
+                called = True
+        r = self.responder.on_text(cid, text, free_text=True, use_llm=called)
         if r is None and m["chat"].get("type") == "private":
             r = (HELP_TEXT, None)  # 1:1 채팅에서는 모르는 말에 도움말로 답한다
+        if r is None and called and m["chat"].get("type") != "private" and not text.startswith("/"):
+            r = ("무엇을 원하시는지 잘 모르겠어요. /help 로 할 수 있는 일을 볼 수 있어요.", None)
         if r:
-            self.api.send_message(cid, r[0], r[1])
+            log.info("텔레그램 채팅 %s 요청 %r → %s", cid, text[:60], r[0].split("\n", 1)[0][:60])
+            self.api.send_message(cid, r[0], r[1], reply_to=m.get("message_id"))
 
     def on_feedback(self, q: dict, chat_id, m: dict, data: str) -> None:
         _, kind, ref = (data.split(":", 2) + ["", ""])[:3]
@@ -806,6 +822,9 @@ class UpdateListener:
         try:
             me = self.api.call("getMe")
             self.username, self.bot_id = me.get("username", ""), me.get("id")
+            if not me.get("can_read_all_group_messages"):
+                log.info("텔레그램 Group Privacy 켜짐: 그룹에서는 명령과 봇 메시지에 답장한 말만 봇에게 옵니다 "
+                         "(말로 하는 요청을 그룹에서도 받으려면 봇을 그룹 관리자로 지정)")
         except Exception as e:
             log.warning("텔레그램 봇 정보(getMe) 받기 실패: %s", e)
         delay = 1

@@ -116,6 +116,31 @@ class RouteTest(unittest.TestCase):
         self.assertIn("7시, 21시", r.on_text(111, "요약은 7시랑 21시에 보내줘", free_text=True)[0])
         self.assertIn("꺼져 있어요", r.on_text(111, "요약 필요 없어", free_text=True)[0])
 
+    def test_group_free_speech(self):
+        class LLM:
+            calls = 0
+
+            def chat(self, system, user, max_tokens=20):
+                LLM.calls += 1
+                return '{"action": "recent", "arg": ""}'
+        feed(self.store, self.pipe, self.sender, art("[속보] 첫 소식 발표"))
+        api = FakeAPI()
+        lis = UpdateListener(api, Responder(prefs=self.prefs, journal=self.journal, llm=LLM()))
+        lis.username, lis.bot_id = "haeni_sokbo_bot", 999
+        g = {"id": 111, "type": "supergroup"}
+        lis.handle({"update_id": 1, "message": {"message_id": 1, "chat": g, "text": "너가 할 수 있는거 보여줘"}})
+        self.assertIn("할 수 있는 일", api.sent[-1][1])
+        lis.handle({"update_id": 2, "message": {"message_id": 2, "chat": g, "text": "손흥민 소식 그만줘"}})
+        self.assertIn("보내지 않을게요", api.sent[-1][1])
+        lis.handle({"update_id": 3, "message": {"message_id": 3, "chat": g, "text": "오늘 점심 뭐 먹지"}})
+        self.assertEqual(len(api.sent), 2)
+        self.assertEqual(LLM.calls, 0)  # 봇을 안 부른 그룹 대화는 AI에게 보내지 않는다
+        lis.handle({"update_id": 4, "message": {"message_id": 4, "chat": g, "text": "속보봇아 아까 뭐 왔었어"}})
+        self.assertEqual(LLM.calls, 1)
+        self.assertIn("첫 소식", api.sent[-1][1])
+        lis.handle({"update_id": 5, "message": {"message_id": 5, "chat": g, "text": "/exclude 한미정상회담"}})
+        self.assertIn("앞으로 '한미정상회담'", api.sent[-1][1])
+
     def test_llm_route(self):
         class LLM:
             def __init__(self, out):
