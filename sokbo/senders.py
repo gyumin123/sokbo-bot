@@ -33,7 +33,7 @@ class FileSender:
             f.write(f"=== {datetime.now().astimezone():%Y-%m-%d %H:%M:%S} ({msg.kind}{cat})\n{msg.render()}\n\n")
 
 
-def build_senders(names: list[str], root: Path, prefs=None) -> list:
+def build_senders(names: list[str], root: Path, prefs=None, mute_filter=None) -> list:
     senders = []
     for name in names:
         if name == "console":
@@ -42,12 +42,12 @@ def build_senders(names: list[str], root: Path, prefs=None) -> list:
             senders.append(FileSender(root / "outbox.log"))
         elif name == "telegram":
             if os.environ.get("TELEGRAM_BOT_TOKEN") and os.environ.get("TELEGRAM_CHAT_ID"):
-                senders.append(TelegramSender(prefs=prefs))
+                senders.append(TelegramSender(prefs=prefs, mute_filter=mute_filter))
             else:
                 log.warning("텔레그램 키가 없어 텔레그램 발송은 건너뜁니다")
         elif name == "kakao":
             if os.environ.get("KAKAO_BOT_TOKEN") and os.environ.get("KAKAO_BOT_GROUP_KEY"):
-                senders.append(KakaoBotSender(prefs=prefs))
+                senders.append(KakaoBotSender(prefs=prefs, mute_filter=mute_filter))
             else:
                 log.warning("카카오톡 봇 키가 없어 카카오톡 발송은 건너뜁니다")
         else:
