@@ -186,6 +186,13 @@ class Journal:
                  exclude_event or -1)).fetchall()
         return [r[0] for r in rows if r[0]]
 
+    def move_chat(self, old: str, new: str) -> None:
+        """그룹 ID가 바뀌었을 때 발송 기록과 신고를 새 ID로 옮긴다."""
+        with self.lock:
+            self.db.execute("UPDATE decisions SET chat_id=? WHERE chat_id=?", (new, old))
+            self.db.execute("UPDATE feedback SET chat_id=? WHERE chat_id=?", (new, old))
+            self.db.commit()
+
     def recent_rendered(self, chat_id, limit: int = 3) -> list[str]:
         """이 채팅에 보낸 최근 속보를 발송 형식으로 (최근 것부터). 봇이 다시 켜져도 남아 있다."""
         with self.lock:

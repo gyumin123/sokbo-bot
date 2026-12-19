@@ -6,3 +6,6 @@ __pycache__/
 outbox.log.1
 room_prefs.json
 room_prefs.tmp
+.env.tmp
+.env.bak.*
+room_prefs.json.bak.*

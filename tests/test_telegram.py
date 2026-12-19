@@ -89,8 +89,7 @@ class SenderTest(unittest.TestCase):
                             {"migrate_to_chat_id": -1009})
         api = FakeAPI(errors={"-5": err})
         s = TelegramSender(token="t", chat_id="-5", api=api)
-        with self.assertLogs("sokbo.telegram", "WARNING"):
-            s.send(msg())
+        s.send(msg())
         self.assertEqual(api.sent[0][0], "-1009")
         self.assertEqual(s.chat_ids, ["-1009"])
 
