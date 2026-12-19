@@ -98,6 +98,15 @@ class RouteTest(unittest.TestCase):
         self.assertIn("[속보] 첫 소식 발표", fresh.on_text(111, "/recent")[0])
         self.assertIn("아직 이 채팅으로", fresh.on_text(222, "/recent")[0])  # 채팅마다 따로
 
+    def test_recent_falls_back_to_outbox(self):
+        from sokbo.senders import FileSender
+        path = Path(tempfile.mkdtemp()) / "outbox.log"
+        for core in ("옛 소식 하나", "옛 소식 둘"):
+            FileSender(path).send(msg(core))
+        text, _ = Responder(journal=self.journal, outbox=path).on_text(111, "/recent")
+        self.assertTrue(text.startswith("[속보] 옛 소식 둘"))
+        self.assertIn("업데이트 전 발송 기록", text)
+
     def test_group_mention(self):
         feed(self.store, self.pipe, self.sender, art("[속보] 첫 소식 발표"))
         api = FakeAPI()
