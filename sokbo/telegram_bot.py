@@ -13,6 +13,7 @@
 import json
 import logging
 import os
+import re
 import threading
 import time
 import urllib.error
@@ -20,6 +21,8 @@ import urllib.request
 from collections import deque
 
 from .category import CATEGORIES, RoomPrefs, apply_choice, default_categories, wanted
+from .mute import MuteFilter, MuteList, parse_intent, parse_keywords
+from .mute import describe as describe_mutes
 from .pipeline import Message
 
 log = logging.getLogger("sokbo.telegram")
@@ -31,12 +34,17 @@ PREF_PREFIX = "tg:"    # room_prefs.json에서 카카오톡 방 키와 겹치지
 
 COMMANDS = [
     {"command": "category", "description": "받을 분야 보기·고르기"},
+    {"command": "exclude", "description": "받지 않을 키워드 보기·추가 (예: /exclude 손흥민)"},
+    {"command": "include", "description": "뺀 키워드 다시 받기 (예: /include 손흥민)"},
     {"command": "recent", "description": "최근 속보 3건 다시 보기"},
     {"command": "help", "description": "도움말"},
 ]
 HELP_TEXT = ("국내 언론사의 [속보]를 골라 이 채팅으로 바로 알려 드려요.\n\n"
              "/category 받을 분야 보기·고르기 (예: /category 정치 경제, /category 전체)\n"
+             "/exclude 받지 않을 키워드 보기·추가 (예: /exclude 손흥민, 이스라엘)\n"
+             "/include 뺀 키워드 다시 받기 (예: /include 손흥민, /include 전체)\n"
              "/recent 방금 보낸 속보 3건 다시 보기\n"
+             "\"손흥민 소식은 이제 그만\"처럼 말로 해도 키워드를 빼 드려요.\n"
              "출처는 기사를 쓴 언론사, 시각은 기사 발행 시각이에요.")
 PICK_HINT = "누르면 켜고 끌 수 있어요. [긴급]과 분야를 알 수 없는 속보는 항상 보내요."
 
@@ -122,17 +130,35 @@ def describe(cats: list[str]) -> str:
     return "전체" if not cats else ", ".join(cats)
 
 
+def mute_keyboard(keywords: list[str]) -> dict | None:
+    """뺀 키워드마다 누르면 다시 받는 버튼 (한 줄에 3개)."""
+    if not keywords:
+        return None
+    buttons = [{"text": "❌ " + k, "callback_data": f"unmute:{i}"} for i, k in enumerate(keywords)]
+    return {"inline_keyboard": [buttons[i:i + 3] for i in range(0, len(buttons), 3)]}
+
+
+def mute_status(keywords: list[str]) -> str:
+    if not keywords:
+        return ("받지 않을 키워드가 없어요.\n"
+                "/exclude 손흥민 처럼 넣거나 \"손흥민 소식 그만\"이라고 말하면 그 주제는 보내지 않아요.")
+    return (f"받지 않는 키워드: {describe_mutes(keywords)}\n"
+            "이 키워드가 들어간 속보와 같은 주제의 속보는 보내지 않아요. 누르면 다시 받아요.")
+
+
 class TelegramSender:
     """TELEGRAM_CHAT_ID(쉼표로 여러 개)의 채팅마다 받을 분야에 맞는 속보를 보낸다."""
 
     def __init__(self, token: str | None = None, chat_id: str | list | None = None, api=None,
-                 prefs: RoomPrefs | None = None):
+                 prefs: RoomPrefs | None = None, mute_filter: MuteFilter | None = None):
         token = token or os.environ.get("TELEGRAM_BOT_TOKEN", "")
         self.chat_ids = parse_chat_ids(chat_id)
         if not token or not self.chat_ids:
             raise ValueError("TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID 를 .env에 넣어 주세요")
         self.api = api or TelegramAPI(token)
         self.prefs = prefs
+        self.mutes = MuteList(prefs)
+        self.mute_filter = mute_filter or MuteFilter()
         self.recent: deque[Message] = deque(maxlen=3)
 
     @property
@@ -166,6 +192,10 @@ class TelegramSender:
         for cid in list(self.chat_ids):
             if not wanted(msg, self.categories(cid)):
                 continue
+            hit = self.mute_filter.blocked(msg.core, self.mutes.get(PREF_PREFIX + str(cid)))
+            if hit:
+                log.info("텔레그램 채팅 %s: 받지 않을 키워드 '%s'에 걸려 보내지 않음: %s", cid, hit, msg.core)
+                continue
             try:
                 self._send_one(cid, text)
                 sent += 1
@@ -181,10 +211,12 @@ class TelegramSender:
 class Responder:
     """명령과 분야 버튼에 대한 답. 반환값은 (text, reply_markup) 또는 None."""
 
-    def __init__(self, recent=lambda: [], prefs: RoomPrefs | None = None, chat_ids=lambda: []):
+    def __init__(self, recent=lambda: [], prefs: RoomPrefs | None = None, chat_ids=lambda: [], llm=None):
         self.recent = recent
         self.prefs = prefs
         self.chat_ids = chat_ids
+        self.mutes = MuteList(prefs)
+        self.llm = llm
 
     def current(self, chat_id) -> list[str]:
         saved = self.prefs.get(PREF_PREFIX + str(chat_id)) if self.prefs else None
@@ -201,6 +233,39 @@ class Responder:
                 self.prefs.set(PREF_PREFIX + str(chat_id), cats)
         return f"지금 받는 분야: {describe(cats)}\n{PICK_HINT}", category_keyboard(cats)
 
+    def mute_view(self, chat_id) -> tuple[str, dict | None]:
+        kws = self.mutes.get(PREF_PREFIX + str(chat_id))
+        return mute_status(kws), mute_keyboard(kws)
+
+    def mute(self, chat_id, keywords: list[str]) -> tuple[str, dict | None]:
+        room = PREF_PREFIX + str(chat_id)
+        if not keywords:
+            return self.mute_view(chat_id)
+        new = self.mutes.add(room, keywords)
+        kws = self.mutes.get(room)
+        if new:
+            head = f"앞으로 '{', '.join(new)}' 관련 속보는 보내지 않을게요."
+        else:
+            head = f"'{', '.join(keywords)}'은(는) 이미 빼 두었어요."
+        return f"{head}\n지금 받지 않는 키워드: {describe_mutes(kws)}\n다시 받으려면 아래 버튼을 누르거나 /include 키워드", \
+            mute_keyboard(kws)
+
+    def unmute(self, chat_id, keywords: list[str]) -> tuple[str, dict | None]:
+        room = PREF_PREFIX + str(chat_id)
+        if not keywords:
+            return self.mute_view(chat_id)
+        gone = self.mutes.remove(room, keywords)
+        kws = self.mutes.get(room)
+        head = (f"'{', '.join(gone)}' 관련 속보를 다시 보내 드릴게요." if gone
+                else f"'{', '.join(keywords)}'은(는) 받지 않을 키워드에 없어요.")
+        return f"{head}\n지금 받지 않는 키워드: {describe_mutes(kws)}", mute_keyboard(kws)
+
+    def unmute_index(self, chat_id, index: int) -> tuple[str, dict | None]:
+        kws = self.mutes.get(PREF_PREFIX + str(chat_id))
+        if not 0 <= index < len(kws):
+            return self.mute_view(chat_id)
+        return self.unmute(chat_id, [kws[index]])
+
     def welcome(self, chat_id) -> str:
         if str(chat_id) in self.chat_ids():
             return "안녕하세요! 이 채팅으로 속보를 보내고 있어요.\n\n" + HELP_TEXT
@@ -208,7 +273,8 @@ class Responder:
                 f"서버의 .env 에 TELEGRAM_CHAT_ID={chat_id} 를 넣고 봇을 다시 시작하면 속보가 와요.\n"
                 "(여러 곳이면 쉼표로 이어 씁니다)")
 
-    def on_text(self, chat_id, text: str) -> tuple[str, dict | None] | None:
+    def on_text(self, chat_id, text: str, free_text: bool = False) -> tuple[str, dict | None] | None:
+        """free_text: 명령이 아닌 말도 키워드 제외 요청인지 살펴볼지 (1:1 채팅, 그룹에서 봇을 부른 말)."""
         text = text.strip()
         if not text:
             return None
@@ -221,6 +287,16 @@ class Responder:
             if not cmd:
                 arg = text[2:]
             return self.choose(chat_id, arg)
+        if cmd in ("include", "unmute") or (not cmd and re.match(r"제외\s*(해제|취소)", text)):
+            if not cmd:
+                arg = re.sub(r"^제외\s*(해제|취소)", "", text)
+            return self.unmute(chat_id, parse_keywords(arg))
+        if cmd in ("exclude", "mute") or (not cmd and re.match(r"제외(\s|$)", text)):
+            if not cmd:
+                arg = text[2:]
+            if arg.strip() in ("목록", "보기", "리스트"):
+                return self.mute_view(chat_id)
+            return self.mute(chat_id, parse_keywords(arg))
         if cmd == "recent" or (not cmd and text.startswith("최근")):
             items = list(self.recent())[::-1][:3]
             if not items:
@@ -230,6 +306,11 @@ class Responder:
             return self.welcome(chat_id), None
         if cmd == "help":
             return HELP_TEXT, None
+        if not cmd and free_text:
+            intent = parse_intent(text, self.llm)
+            if intent:
+                action, kws = intent
+                return self.mute(chat_id, kws) if action == "add" else self.unmute(chat_id, kws)
         return None  # 그 밖의 대화에는 답하지 않는다 (그룹에서 시끄럽지 않게)
 
 
@@ -240,6 +321,8 @@ class UpdateListener:
         self.api = api
         self.responder = responder
         self.offset = 0
+        self.username = ""   # 봇 사용자 이름 (그룹에서 @봇이름 으로 부른 말을 알아보는 데 씀)
+        self.bot_id = None
         self._stop = threading.Event()
 
     def handle(self, u: dict) -> None:
@@ -249,10 +332,16 @@ class UpdateListener:
             m = q.get("message") or {}
             chat_id = (m.get("chat") or {}).get("id")
             data = q.get("data", "")
-            if chat_id is None or not data.startswith("cat:"):
+            if chat_id is None or not data.startswith(("cat:", "unmute:")):
                 self.api.answer_callback(q["id"])
                 return
-            text, kb = self.responder.choose(chat_id, data[4:])
+            if data.startswith("unmute:"):
+                try:
+                    text, kb = self.responder.unmute_index(chat_id, int(data[7:]))
+                except ValueError:
+                    text, kb = self.responder.mute_view(chat_id)
+            else:
+                text, kb = self.responder.choose(chat_id, data[4:])
             self.api.answer_callback(q["id"], text.split("\n", 1)[0])
             try:
                 self.api.edit_message(chat_id, m["message_id"], text, kb)
@@ -272,7 +361,17 @@ class UpdateListener:
         if not m or "text" not in m:
             return
         cid = m["chat"]["id"]
-        r = self.responder.on_text(cid, m["text"])
+        text = m["text"]
+        free = m["chat"].get("type") == "private"
+        if not free:  # 그룹에서는 @봇이름 으로 부르거나 봇 메시지에 답장한 말만 살펴본다
+            mention = f"@{self.username}".lower() if self.username else ""
+            if mention and mention in text.lower():
+                text = re.sub(re.escape(mention), " ", text, flags=re.I).strip()
+                free = not text.startswith("/")
+            reply_from = ((m.get("reply_to_message") or {}).get("from") or {}).get("id")
+            if self.bot_id is not None and reply_from == self.bot_id:
+                free = True
+        r = self.responder.on_text(cid, text, free_text=free)
         if r is None and m["chat"].get("type") == "private":
             r = (HELP_TEXT, None)  # 1:1 채팅에서는 모르는 말에 도움말로 답한다
         if r:
@@ -291,6 +390,11 @@ class UpdateListener:
             self.api.set_commands(COMMANDS)
         except Exception as e:
             log.warning("텔레그램 명령 메뉴 등록 실패: %s", e)
+        try:
+            me = self.api.call("getMe")
+            self.username, self.bot_id = me.get("username", ""), me.get("id")
+        except Exception as e:
+            log.warning("텔레그램 봇 정보(getMe) 받기 실패: %s", e)
         delay = 1
         while not self._stop.is_set():
             try:

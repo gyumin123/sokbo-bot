@@ -11,6 +11,7 @@
 import json
 import logging
 import os
+import re
 import threading
 import time
 import urllib.error
@@ -18,6 +19,8 @@ import urllib.request
 from collections import deque
 
 from .category import CATEGORIES, RoomPrefs, apply_choice, default_categories, wanted
+from .mute import MuteFilter, MuteList, parse_intent, parse_keywords
+from .mute import describe as describe_mutes
 from .pipeline import Message
 
 log = logging.getLogger("sokbo.kakao")
@@ -30,6 +33,7 @@ CARD_MAX = 400      # TextCard title+description 최대 400자
 HELP_TEXT = ("국내 언론사의 [속보]를 골라 이 방에 바로 알려 드려요.\n\n"
              "• 분야: 받을 분야 보기·고르기 (예: 분야 정치 경제)\n"
              "• 최근 속보: 방금 보낸 속보 3건 다시 보기\n"
+             "• 제외: 받지 않을 키워드 보기·추가 (예: 제외 손흥민, 제외해제 손흥민, \"손흥민 소식 그만\")\n"
              "• 출처는 기사를 쓴 언론사, 시각은 기사 발행 시각이에요.")
 WELCOME_TEXT = ("안녕하세요! 어떤 분야의 속보를 받을까요?\n"
                 "아래 분야를 누르면 켜지고, 한 번 더 누르면 꺼져요. 고르기 전에는 전체를 보내요.")
@@ -110,7 +114,7 @@ class KakaoBotSender:
     """봇이 초대된 그룹채팅방(KAKAO_BOT_GROUP_KEY, 쉼표로 여러 개)에 속보를 보낸다."""
 
     def __init__(self, token: str | None = None, group_keys: list[str] | str | None = None, api=None,
-                 prefs: RoomPrefs | None = None):
+                 prefs: RoomPrefs | None = None, mute_filter: MuteFilter | None = None):
         token = token or os.environ.get("KAKAO_BOT_TOKEN", "")
         keys = group_keys if group_keys is not None else os.environ.get("KAKAO_BOT_GROUP_KEY", "")
         if isinstance(keys, str):
@@ -120,6 +124,8 @@ class KakaoBotSender:
             raise ValueError("KAKAO_BOT_TOKEN, KAKAO_BOT_GROUP_KEY 를 .env에 넣어 주세요")
         self.api = api or KakaoAPI(token)
         self.prefs = prefs
+        self.mutes = MuteList(prefs)
+        self.mute_filter = mute_filter or MuteFilter()
         self.recent: deque[Message] = deque(maxlen=3)
 
     def categories(self, key: str) -> list[str]:
@@ -131,6 +137,10 @@ class KakaoBotSender:
         failed = 0
         for key in self.group_keys:
             if not wanted(msg, self.categories(key)):
+                continue
+            hit = self.mute_filter.blocked(msg.core, self.mutes.get(key))
+            if hit:
+                log.info("카카오톡 방 %s…: 받지 않을 키워드 '%s'에 걸려 보내지 않음: %s", key[:6], hit, msg.core)
                 continue
             try:
                 self.api.send_message(key, skill(card(msg)))
@@ -145,9 +155,29 @@ class KakaoBotSender:
 class Responder:
     """멘션·입장 이벤트에 대한 답장 내용 (심사 가이드: 웰컴 메시지, 빈 발화엔 도움말)."""
 
-    def __init__(self, recent=lambda: [], prefs: RoomPrefs | None = None):
+    def __init__(self, recent=lambda: [], prefs: RoomPrefs | None = None, llm=None):
         self.recent = recent
         self.prefs = prefs
+        self.mutes = MuteList(prefs)
+        self.llm = llm
+
+    def mute_reply(self, room: str, action: str, keywords: list[str]) -> dict:
+        """받지 않을 키워드 보기(view)·추가(add)·지우기(remove)."""
+        if action == "add" and keywords:
+            new = self.mutes.add(room, keywords) if room else []
+            head = (f"앞으로 '{', '.join(new)}' 관련 속보는 보내지 않을게요.\n" if new
+                    else f"'{', '.join(keywords)}'은(는) 이미 빼 두었어요.\n")
+        elif action == "remove" and keywords:
+            gone = self.mutes.remove(room, keywords) if room else []
+            head = (f"'{', '.join(gone)}' 관련 속보를 다시 보내 드릴게요.\n" if gone
+                    else f"'{', '.join(keywords)}'은(는) 받지 않을 키워드에 없어요.\n")
+        else:
+            head = ""
+        kws = self.mutes.get(room) if room else []
+        quick = [{"action": "message", "label": _cut("❌ " + k, 14), "messageText": f"제외해제 {k}"}
+                 for k in kws[:10]]
+        return skill(text(head + f"받지 않는 키워드: {describe_mutes(kws)}\n"
+                          "예: '제외 손흥민', '제외해제 손흥민', '손흥민 소식 그만'"), quick=quick or None)
 
     def current(self, room: str) -> list[str]:
         saved = self.prefs.get(room) if (self.prefs and room) else None
@@ -176,6 +206,12 @@ class Responder:
         if event != "MESSAGE_CREATE":
             return None
         content = d.get("content", "")
+        m = re.match(r"(?:@\S+\s*)?제외\s*(해제|취소)?(?:\s+(.*)|$)", content.strip())
+        if m:
+            arg = (m.group(2) or "").strip()
+            if not arg or arg in ("목록", "보기", "리스트"):
+                return self.mute_reply(room, "view", [])
+            return self.mute_reply(room, "remove" if m.group(1) else "add", parse_keywords(arg))
         if "분야" in content:
             return self.choose(room, content)
         if "최근" in content:
@@ -183,6 +219,10 @@ class Responder:
             if not items:
                 return skill(text("아직 보낸 속보가 없어요. 새 속보가 나오면 바로 알려 드릴게요."))
             return skill(*[card(m) for m in items[:3]])
+        said = re.sub(r"^(?:@\S+\s*)+", "", content.strip())
+        intent = parse_intent(said, self.llm) if said else None
+        if intent:
+            return self.mute_reply(room, *intent)
         return skill(text(HELP_TEXT))
 
 
