@@ -139,6 +139,10 @@ class FakeLLM:
         self.calls += 1
         return self.answer
 
+    def already_sent(self, core, sent):
+        self.calls += 1
+        return None if self.answer is None else int(self.answer)
+
 
 class LLMAssistTest(unittest.TestCase):
     A = "서울중앙지법 부장판사회의, 정족수 미달로 개의 대기"
@@ -161,11 +165,37 @@ class LLMAssistTest(unittest.TestCase):
         self.assertEqual(len(self.run_pair(FakeLLM(None))), 1)  # 실패하면 규칙대로
 
     def test_llm_not_called_for_clear_cases(self):
-        llm = FakeLLM(True)
+        llm = FakeLLM(False)
         p = Pipeline(EventStore(sqlite3.connect(":memory:"), llm=llm))
         p.process([art("[속보] 경기 공장 화재…3명 사망")], NOW)
-        p.process([art("[속보] 울산 이동경, 2년 연속 K리그1 MVP", "뉴시스")], NOW)
-        self.assertEqual(llm.calls, 0)  # 전혀 다른 제목은 묻지 않음
+        p.process([art("[속보] 경기 공장 화재로 3명 사망", "뉴시스")], NOW)
+        self.assertEqual(llm.calls, 0)  # 첫 속보이거나 글자만으로 같은 사건이면 묻지 않음
+        p.process([art("전혀 다른 일반 기사(종합)", "뉴시스")], NOW)
+        self.assertEqual(llm.calls, 0)  # 보낸 적 없는 사건의 (종합)도 묻지 않음
+
+    def test_reworded_breaking_not_sent(self):
+        """2026-12-19 정상회담 '2시간 진행'이 표현만 바뀌어 여러 번 나간 문제."""
+        class Picks(FakeLLM):
+            def already_sent(self, core, sent):
+                self.seen = sent
+                return 2
+        llm = Picks(None)
+        p = Pipeline(EventStore(sqlite3.connect(":memory:"), llm=FakeLLM(False)))
+        p.process([art("[속보] 울산 이동경, 2년 연속 K리그1 MVP")], NOW)
+        p.process([art('[속보] 위성락 "거의 2시간에 걸쳐 일정 가졌다"')], NOW)
+        p.events.llm = llm
+        self.assertEqual(p.process([art("[속보] 한미 마러라고 정상회담 110분여간 진행", "SBS")], NOW), [])
+        self.assertEqual(len(llm.seen), 2)  # 글자가 겹치지 않는 사건까지 모두 보여 준다
+        ev = next(e for e in p.events.recent(NOW) if "위성락" in e.first_title)
+        self.assertIn("SBS", ev.sources)
+
+    def test_client_already_sent(self):
+        from sokbo.llm import LLMClient
+        c = LLMClient("https://x/v1", "k", "m")
+        for content, want in (('{"same": 2}', 2), ('{"same": 0}', 0), ('{"same": 9}', None),
+                              ('{"same": true}', None), ('{"same": "2"}', None), ("", None), ("{}", None)):
+            c._post = lambda body, t=content: {"choices": [{"message": {"content": t}}]}
+            self.assertEqual(c.already_sent("새", ["가", "나"]), want, content)
 
     def test_client_parses_and_limits(self):
         from sokbo.llm import LLMClient
