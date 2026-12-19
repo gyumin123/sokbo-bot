@@ -19,10 +19,14 @@ import time
 import urllib.error
 import urllib.request
 from collections import deque
+from datetime import datetime
 
 from .category import CATEGORIES, RoomPrefs, apply_choice, default_categories, wanted
-from .mute import MuteFilter, MuteList, parse_intent, parse_keywords
+from . import delivery as dl
+from .mute import WATCH_KEY, WATCH_PROMPT, MuteFilter, MuteList, parse_intent, parse_keywords
 from .mute import describe as describe_mutes
+from .events import similarity
+from .journal import AI_REASONS, REASONS
 from .pipeline import Message
 
 log = logging.getLogger("sokbo.telegram")
@@ -33,19 +37,79 @@ RETRY_MAX_WAIT = 30    # 429일 때 기다릴 최대 초 (넘으면 이번 건�
 PREF_PREFIX = "tg:"    # room_prefs.json에서 카카오톡 방 키와 겹치지 않게 붙인다
 
 COMMANDS = [
+    {"command": "help", "description": "할 수 있는 일 모두 보기"},
+    {"command": "start", "description": "이 채팅이 속보를 받는지 확인"},
     {"command": "category", "description": "받을 분야 보기·고르기"},
     {"command": "exclude", "description": "받지 않을 키워드 보기·추가 (예: /exclude 손흥민)"},
     {"command": "include", "description": "뺀 키워드 다시 받기 (예: /include 손흥민)"},
     {"command": "recent", "description": "최근 속보 3건 다시 보기"},
-    {"command": "help", "description": "도움말"},
+    {"command": "watch", "description": "꼭 받을 관심 키워드 (예: /watch 삼성전자)"},
+    {"command": "quiet", "description": "방해 금지 시간 (예: /quiet 23-07)"},
+    {"command": "digest", "description": "아침·저녁 요약 시각 (예: /digest 8 20)"},
+    {"command": "why", "description": "그 속보가 왜 안 왔는지 보기 (예: /why 손흥민)"},
+    {"command": "feedback", "description": "모인 오판 신고 보기"},
 ]
-HELP_TEXT = ("국내 언론사의 [속보]를 골라 이 채팅으로 바로 알려 드려요.\n\n"
-             "/category 받을 분야 보기·고르기 (예: /category 정치 경제, /category 전체)\n"
+HELP_TEXT = ("국내 언론사의 [속보]를 골라 이 채팅으로 바로 알려 드려요. 할 수 있는 일은 이래요.\n\n"
+             "📌 확인\n"
+             "/start 이 채팅이 속보를 받는 목록에 있는지 확인\n"
+             "/recent 방금 보낸 속보 3건 다시 보기\n\n"
+             "⚙️ 받을 속보 고르기\n"
+             "/category 받을 분야 켜고 끄기 (예: /category 정치 경제, /category 전체)\n"
              "/exclude 받지 않을 키워드 보기·추가 (예: /exclude 손흥민, 이스라엘)\n"
              "/include 뺀 키워드 다시 받기 (예: /include 손흥민, /include 전체)\n"
-             "/recent 방금 보낸 속보 3건 다시 보기\n"
-             "\"손흥민 소식은 이제 그만\"처럼 말로 해도 키워드를 빼 드려요.\n"
-             "출처는 기사를 쓴 언론사, 시각은 기사 발행 시각이에요.")
+             "/watch 꼭 받을 관심 키워드 (예: /watch 삼성전자). 분야를 꺼 두거나 제외 키워드와 겹쳐도 보내고 ⭐을 붙여요. "
+             "/unwatch 삼성전자 로 풀어요.\n"
+             "\"손흥민 소식은 이제 그만\", \"삼성전자 소식은 꼭 알려줘\"처럼 말로 해도 돼요.\n\n"
+             "⏰ 시간 정하기\n"
+             "/quiet 23-07 방해 금지 시간: 이때는 [긴급]만 바로 보내고 나머지는 끝나는 시각에 모아 보내요 (/quiet 끄기)\n"
+             "/digest 8 20 아침·저녁 요약: 그 시각에 지난 12시간 속보를 사건별 한 줄로 모아 보내요 "
+             "(/digest 지금, /digest 끄기)\n\n"
+             "🔍 AI 판단 확인·바로잡기\n"
+             "/why 키워드: 그 속보가 왜 안 왔는지 (같은 소식·새 사실 없음·분야·제외 키워드 등) 알려 드려요. "
+             "\"손흥민 속보 왜 안 왔어?\"처럼 물어도 돼요.\n"
+             "속보 아래 [🔁 이미 받은 소식이에요] 버튼: 중복으로 보낸 속보를 신고해요.\n"
+             "/why 답의 [📮 놓친 속보로 신고] 버튼: 보냈어야 할 속보를 신고해요.\n"
+             "/feedback 모인 신고 보기. 최근 신고는 AI가 같은 소식인지 판단할 때 예시로 참고해요.\n\n"
+             "같은 사건은 AI가 하나로 묶고, 새 사실이 있을 때만 [후속]으로 보내요. "
+             "출처는 기사를 쓴 언론사, 시각은 기사 발행 시각이에요.\n"
+             "그룹에서는 /recent@봇이름 처럼 명령 뒤에 봇 이름을 붙이거나, 봇 메시지에 답장으로 말해 주세요. "
+             "(텔레그램 기본 설정상 그룹의 일반 대화는 봇에게 전달되지 않아요)")
+# "너는 뭘 할 수 있어?", "기능 알려줘" 같은 말 → 도움말
+HELP_RE = re.compile(
+    r"(뭘|뭐|무엇|어떤\s*것|어떤\s*걸|어떤걸|무슨\s*일)\S*\s*(을|를)?\s*(할|해\s*줄|해줄)\s*수"
+    r"|할\s*수\s*있는\s*(게|것|거|일|기능)"
+    r"|(기능|명령어?|사용법|쓰는\s*법)\s*(을|를|이|가|좀)?\s*(알려|보여|뭐|목록|설명|있)"
+    r"|^\s*(도움말|사용법|명령어|기능|help|도와줘)\s*\??\s*$", re.I)
+# "손흥민 속보 왜 안 왔어?", "왜 손흥민 소식은 안 와?" → /why 손흥민
+_WHY_TAIL = r"\s*(?:속보|소식|기사|뉴스)?\s*(?:는|은|이|가|도)?\s*"
+WHY_RE = [re.compile(r"^(?P<kw>.+?)" + _WHY_TAIL + r"왜\s*(?:안|못)\s*(?:왔|와|오|보냈|보내|받|떴|떠)"),
+          re.compile(r"^왜\s*(?P<kw>.+?)" + _WHY_TAIL + r"(?:안|못)\s*(?:왔|와|오|보냈|보내|받|떴|떠)")]
+RECENT_RE = re.compile(r"(최근|방금|아까|오늘|지금까지|마지막).{0,8}(속보|기사|소식|뉴스|보낸\s*거)"
+                       r"|(속보|기사|소식|뉴스).{0,4}(다시|또)\s*(보여|알려)")
+ROUTE_ACTIONS = ("start", "help", "recent", "category", "exclude", "include", "watch", "unwatch",
+                 "why", "quiet", "digest", "feedback")
+ROUTE_PROMPT = (
+    "텔레그램 속보 알림 봇에게 사용자가 명령어 없이 한 말이 주어진다. 어떤 기능을 원하는지 골라라.\n"
+    "- recent: 최근에 보낸 속보를 다시 보고 싶다 (예: '최근 기사 보여줘', '아까 뭐 왔어?')\n"
+    "- help: 봇이 뭘 할 수 있는지, 사용법\n"
+    "- start: 이 채팅이 속보를 받는지 확인\n"
+    "- category: 받을 분야 보기·바꾸기. arg에 분야 이름(정치, 경제, 사회, 국제, 북한, 재난·사고, IT·과학, "
+    "문화·연예, 스포츠, 전체) 또는 빈 값\n"
+    "- exclude: 특정 주제 속보를 받지 않겠다. arg에 키워드 (예: '손흥민 소식 그만' → 손흥민)\n"
+    "- include: 뺀 주제를 다시 받겠다. arg에 키워드\n"
+    "- watch: 특정 주제 속보는 꼭 받겠다. arg에 키워드 (예: '삼성전자 소식은 꼭 알려줘')\n"
+    "- unwatch: 꼭 받기로 한 주제를 풀겠다. arg에 키워드\n"
+    "- why: 어떤 속보가 왜 안 왔는지 묻는다. arg에 키워드\n"
+    "- quiet: 방해 금지 시간 정하기·끄기. arg는 '23-07' 같은 시각 범위, '끄기' 또는 빈 값\n"
+    "- digest: 아침·저녁 요약. arg는 '8 20' 같은 시각, '지금'(바로 요약 보기), '끄기' 또는 빈 값\n"
+    "- feedback: 모인 오판 신고 보기\n"
+    "- none: 그 밖의 말 (잡담, 봇과 상관없는 말)\n"
+    "키워드는 기사 제목에 그대로 나올 짧은 명사만 쓰고 '소식', '뉴스', '속보' 같은 말은 빼라. "
+    "여러 개면 쉼표로 잇는다.\n"
+    '반드시 JSON 한 줄로만 답하라: {"action": "recent", "arg": ""}'
+)
+FEEDBACK_BUTTON = "🔁 이미 받은 소식이에요"
+WHY_HOURS = 24
 PICK_HINT = "누르면 켜고 끌 수 있어요. [긴급]과 분야를 알 수 없는 속보는 항상 보내요."
 
 
@@ -105,6 +169,10 @@ class TelegramAPI:
             body["reply_markup"] = reply_markup
         self.call("editMessageText", body)
 
+    def edit_markup(self, chat_id, message_id: int, reply_markup: dict | None) -> None:
+        self.call("editMessageReplyMarkup", {"chat_id": chat_id, "message_id": message_id,
+                                             "reply_markup": reply_markup or {"inline_keyboard": []}})
+
     def set_commands(self, commands: list[dict]) -> None:
         self.call("setMyCommands", {"commands": commands})
 
@@ -138,6 +206,32 @@ def mute_keyboard(keywords: list[str]) -> dict | None:
     return {"inline_keyboard": [buttons[i:i + 3] for i in range(0, len(buttons), 3)]}
 
 
+def feedback_keyboard(msg: Message) -> dict | None:
+    """속보 아래 오판 신고 버튼 (TELEGRAM_FEEDBACK_BUTTONS=0 이면 달지 않는다)."""
+    if not msg.event_id or os.environ.get("TELEGRAM_FEEDBACK_BUTTONS", "1") == "0":
+        return None
+    return {"inline_keyboard": [[{"text": FEEDBACK_BUTTON, "callback_data": f"fb:dup:{msg.event_id}"}]]}
+
+
+def _hm(dt) -> str:
+    return dt.astimezone(dl.KST).strftime("%H:%M") if dt else "--:--"
+
+
+def watch_keyboard(keywords: list[str]) -> dict | None:
+    if not keywords:
+        return None
+    buttons = [{"text": "❌ " + k, "callback_data": f"unwatch:{i}"} for i, k in enumerate(keywords)]
+    return {"inline_keyboard": [buttons[i:i + 3] for i in range(0, len(buttons), 3)]}
+
+
+def watch_status(keywords: list[str]) -> str:
+    if not keywords:
+        return ("관심 키워드가 없어요.\n"
+                "/watch 삼성전자 처럼 넣거나 \"삼성전자 소식은 꼭 알려줘\"라고 말하면 분야 설정과 상관없이 보내요.")
+    return (f"관심 키워드: {describe_mutes(keywords)}\n"
+            "이 주제의 속보는 분야를 꺼 두거나 제외 키워드와 겹쳐도 ⭐을 붙여 보내요. 누르면 풀어요.")
+
+
 def mute_status(keywords: list[str]) -> str:
     if not keywords:
         return ("받지 않을 키워드가 없어요.\n"
@@ -150,7 +244,8 @@ class TelegramSender:
     """TELEGRAM_CHAT_ID(쉼표로 여러 개)의 채팅마다 받을 분야에 맞는 속보를 보낸다."""
 
     def __init__(self, token: str | None = None, chat_id: str | list | None = None, api=None,
-                 prefs: RoomPrefs | None = None, mute_filter: MuteFilter | None = None):
+                 prefs: RoomPrefs | None = None, mute_filter: MuteFilter | None = None, journal=None,
+                 delivery=None):
         token = token or os.environ.get("TELEGRAM_BOT_TOKEN", "")
         self.chat_ids = parse_chat_ids(chat_id)
         if not token or not self.chat_ids:
@@ -159,7 +254,11 @@ class TelegramSender:
         self.prefs = prefs
         self.mutes = MuteList(prefs)
         self.mute_filter = mute_filter or MuteFilter()
+        self.watches = MuteList(prefs, WATCH_KEY)
+        self.watch_filter = MuteFilter(self.mute_filter.llm, WATCH_PROMPT)
         self.recent: deque[Message] = deque(maxlen=3)
+        self.journal = journal    # 선택: 채팅마다 보냈는지·왜 걸렀는지 기록 (/why, 요약)
+        self.delivery = delivery  # 선택: 방해 금지 대기열·요약 기록 (sokbo.delivery.Delivery)
 
     @property
     def chat_id(self) -> str:  # 예전 코드·테스트 호환 (첫 번째 채팅)
@@ -172,9 +271,22 @@ class TelegramSender:
         saved = self.prefs.get(PREF_PREFIX + str(chat_id)) if self.prefs else None
         return saved if saved is not None else default_categories()
 
-    def _send_one(self, chat_id: str, text: str) -> None:
+    def pref(self, key: str, chat_id):
+        return self.prefs.get(key + PREF_PREFIX + str(chat_id)) if self.prefs else None
+
+    def digest_hours(self, chat_id) -> list[int]:
+        saved = self.pref(dl.DIGEST_KEY, chat_id)
+        return saved if saved is not None else dl.default_digest_hours()
+
+    def _note(self, chat_id, msg: Message, verdict: str, reason: str, detail: str = "") -> None:
+        if self.journal is not None:
+            self.journal.record(title=msg.core, core=msg.core, source=msg.source, link=msg.link,
+                                published=msg.published, verdict=verdict, reason=reason, detail=detail,
+                                event_id=msg.event_id, chat_id=str(chat_id))
+
+    def _send_one(self, chat_id: str, text: str, markup: dict | None = None) -> None:
         try:
-            self.api.send_message(chat_id, text)
+            self.api.send_message(chat_id, text, markup)
         except TelegramError as e:
             new_id = e.parameters.get("migrate_to_chat_id")
             if not new_id:
@@ -184,35 +296,86 @@ class TelegramSender:
             log.warning("텔레그램 그룹 ID가 바뀌었습니다: .env의 TELEGRAM_CHAT_ID에서 %s 를 %s 로 바꿔 주세요",
                         chat_id, new_id)
             self.chat_ids = [new_id if c == chat_id else c for c in self.chat_ids]
-            self.api.send_message(new_id, text)
+            self.api.send_message(new_id, text, markup)
 
     def send(self, msg: Message) -> None:
         text = msg.render()
+        markup = feedback_keyboard(msg)
         failed = sent = 0
         for cid in list(self.chat_ids):
-            if not wanted(msg, self.categories(cid)):
-                continue
-            hit = self.mute_filter.blocked(msg.core, self.mutes.get(PREF_PREFIX + str(cid)))
-            if hit:
-                log.info("텔레그램 채팅 %s: 받지 않을 키워드 '%s'에 걸려 보내지 않음: %s", cid, hit, msg.core)
+            room = PREF_PREFIX + str(cid)
+            watched = self.watch_filter.blocked(msg.core, self.watches.get(room))  # 관심 키워드는 분야·제외보다 우선
+            if not watched:
+                if not wanted(msg, self.categories(cid)):
+                    self._note(cid, msg, "skip", "category", msg.category)
+                    continue
+                hit = self.mute_filter.blocked(msg.core, self.mutes.get(room))
+                if hit:
+                    log.info("텔레그램 채팅 %s: 받지 않을 키워드 '%s'에 걸려 보내지 않음: %s", cid, hit, msg.core)
+                    self._note(cid, msg, "skip", "muted", hit)
+                    continue
+            star = "⭐ " if watched else ""
+            detail = msg.label + (f" 관심 {watched}" if watched else "")
+            if (self.delivery is not None and msg.label != "[긴급]"
+                    and dl.in_quiet(self.pref(dl.QUIET_KEY, cid))):
+                self.delivery.queue(cid, star + dl.queue_line(msg))
+                self._note(cid, msg, "sent", "sent", detail + " 방해 금지로 모아 보냄")
+                sent += 1
                 continue
             try:
-                self._send_one(cid, text)
+                self._send_one(cid, star + text, markup)
                 sent += 1
+                self._note(cid, msg, "sent", "sent", detail)
             except Exception as e:
                 log.error("%s (채팅 %s)", e, cid)
                 failed += 1
+                self._note(cid, msg, "skip", "failed", str(e)[:100])
         if failed:
             raise RuntimeError(f"텔레그램: {failed}/{len(self.chat_ids)}개 채팅 전송 실패")
         if sent:
             self.recent.append(msg)
 
 
+    def tick(self, now: datetime | None = None) -> None:
+        """수집 주기마다 부른다: 방해 금지가 끝난 채팅에 모아 둔 속보를 보내고, 요약 시각이면 요약을 보낸다."""
+        if self.delivery is None:
+            return
+        now = dl.kst(now)
+        for cid in self.delivery.queued_chats():
+            if cid not in self.chat_ids or dl.in_quiet(self.pref(dl.QUIET_KEY, cid), now):
+                continue
+            items = self.delivery.take(cid)
+            if items:
+                head = f"🌙 방해 금지 시간 동안 온 속보 {len(items)}건이에요."
+                for part in dl.chunk(head, items):
+                    self._try_send(cid, part)
+        if self.journal is None:
+            return
+        for cid in list(self.chat_ids):
+            if now.hour not in self.digest_hours(cid):
+                continue
+            if not self.delivery.mark_digest(cid, f"{now:%Y-%m-%d %H}"):
+                continue
+            text = dl.build_digest(self.journal, cid, now)
+            if text:
+                for part in dl.chunk(text, []):
+                    self._try_send(cid, part)
+
+    def _try_send(self, cid, text: str) -> None:
+        try:
+            self._send_one(cid, text)
+        except Exception as e:
+            log.error("%s (채팅 %s)", e, cid)
+
+
 class Responder:
     """명령과 분야 버튼에 대한 답. 반환값은 (text, reply_markup) 또는 None."""
 
-    def __init__(self, recent=lambda: [], prefs: RoomPrefs | None = None, chat_ids=lambda: [], llm=None):
+    def __init__(self, recent=lambda: [], prefs: RoomPrefs | None = None, chat_ids=lambda: [], llm=None,
+                 journal=None):
         self.recent = recent
+        self.journal = journal
+        self.watches = MuteList(prefs, WATCH_KEY)
         self.prefs = prefs
         self.chat_ids = chat_ids
         self.mutes = MuteList(prefs)
@@ -266,6 +429,214 @@ class Responder:
             return self.mute_view(chat_id)
         return self.unmute(chat_id, [kws[index]])
 
+    def recent_view(self, chat_id) -> str:
+        items = self.journal.recent_rendered(chat_id) if self.journal is not None else []
+        if not items:  # 판단 기록이 없으면(예전 버전) 메모리에 있는 것
+            items = [m.render() for m in list(self.recent())[::-1][:3]]
+        if not items:
+            return "아직 이 채팅으로 보낸 속보가 없어요. 새 속보가 나오면 바로 알려 드릴게요."
+        return "\n\n".join(items)
+
+    def route(self, text: str) -> tuple[str, str] | None:
+        """명령어 없이 한 말 → (명령, 인자). 분명한 말은 규칙으로, 나머지는 AI에게 묻는다.
+        키워드 제외·관심처럼 규칙으로 못 잡은 말은 None (on_text가 이어서 살핀다)."""
+        for r in WHY_RE:
+            m = r.match(text)
+            if m:
+                return "why", m.group("kw")
+        if HELP_RE.search(text):
+            return "help", ""
+        if RECENT_RE.search(text):
+            return "recent", ""
+        if re.search(r"방해\s*금지", text):
+            if re.search(r"(끄|꺼|해제|풀|취소|없애)", text):
+                return "quiet", "끄기"
+            nums = re.findall(r"\d{1,2}", text)
+            return "quiet", "-".join(nums[:2]) if len(nums) >= 2 else ""
+        if re.search(r"요약", text):
+            nums = re.findall(r"\d{1,2}", text)
+            if re.search(r"(끄|꺼|그만|필요\s*없|해제)", text):
+                return "digest", "끄기"
+            return "digest", " ".join(nums) if nums else ("지금" if re.search(r"(해|보여|줘|알려)", text) else "")
+        if re.search(r"신고.{0,6}(목록|모아|보여|현황|몇)", text):
+            return "feedback", ""
+        if self.llm is not None:
+            return self._llm_route(text)
+        return None
+
+    def _llm_route(self, text: str) -> tuple[str, str] | None:
+        out = self.llm.chat(ROUTE_PROMPT, f"사용자의 말: {text[:300]}", max_tokens=300)
+        if not out:
+            return None
+        try:
+            d = json.loads(out[out.index("{"):out.rindex("}") + 1])
+        except (ValueError, json.JSONDecodeError):
+            log.warning("LLM 명령 해석 실패: %r", out[:80])
+            return None
+        action, arg = str(d.get("action") or "none"), str(d.get("arg") or "").strip()[:100]
+        if action not in ROUTE_ACTIONS:
+            return None
+        if action in ("exclude", "include", "watch", "unwatch", "why") and not arg:
+            return None
+        return action, arg
+
+    # ---- 관심 키워드 -----------------------------------------------------------
+    def watch_view(self, chat_id) -> tuple[str, dict | None]:
+        kws = self.watches.get(PREF_PREFIX + str(chat_id))
+        return watch_status(kws), watch_keyboard(kws)
+
+    def watch(self, chat_id, keywords: list[str]) -> tuple[str, dict | None]:
+        room = PREF_PREFIX + str(chat_id)
+        if not keywords:
+            return self.watch_view(chat_id)
+        new = self.watches.add(room, keywords)
+        kws = self.watches.get(room)
+        head = (f"앞으로 '{', '.join(new)}' 관련 속보는 분야·제외 설정과 상관없이 ⭐을 붙여 꼭 보낼게요." if new
+                else f"'{', '.join(keywords)}'은(는) 이미 관심 키워드예요.")
+        return f"{head}\n관심 키워드: {describe_mutes(kws)}\n풀려면 아래 버튼을 누르거나 /unwatch 키워드", watch_keyboard(kws)
+
+    def unwatch(self, chat_id, keywords: list[str]) -> tuple[str, dict | None]:
+        room = PREF_PREFIX + str(chat_id)
+        if not keywords:
+            return self.watch_view(chat_id)
+        gone = self.watches.remove(room, keywords)
+        kws = self.watches.get(room)
+        head = (f"'{', '.join(gone)}'을(를) 관심 키워드에서 뺐어요. 이제 분야·제외 설정대로 보내요." if gone
+                else f"'{', '.join(keywords)}'은(는) 관심 키워드에 없어요.")
+        return f"{head}\n관심 키워드: {describe_mutes(kws)}", watch_keyboard(kws)
+
+    def unwatch_index(self, chat_id, index: int) -> tuple[str, dict | None]:
+        kws = self.watches.get(PREF_PREFIX + str(chat_id))
+        if not 0 <= index < len(kws):
+            return self.watch_view(chat_id)
+        return self.unwatch(chat_id, [kws[index]])
+
+    # ---- 방해 금지·요약 ---------------------------------------------------------
+    def quiet(self, chat_id, arg: str) -> tuple[str, None]:
+        key = dl.QUIET_KEY + PREF_PREFIX + str(chat_id)
+        cur = self.prefs.get(key) if self.prefs else None
+        if not arg.strip():
+            return dl.describe_quiet(cur), None
+        v = dl.parse_quiet(arg)
+        if v is None:
+            return "시간을 '시작-끝'으로 알려 주세요. 예: /quiet 23-07 (밤 11시~아침 7시), 끄기: /quiet 끄기", None
+        if self.prefs:
+            self.prefs.set(key, None if v == "off" else list(v))
+        if v == "off":
+            return "방해 금지 시간을 껐어요. 이제 속보를 바로 보내요.", None
+        return dl.describe_quiet(list(v)), None
+
+    def digest(self, chat_id, arg: str) -> tuple[str, None]:
+        key = dl.DIGEST_KEY + PREF_PREFIX + str(chat_id)
+        saved = self.prefs.get(key) if self.prefs else None
+        hours = saved if saved is not None else dl.default_digest_hours()
+        a = arg.strip()
+        if not a:
+            return dl.describe_digest(hours), None
+        if a in ("지금", "now", "보기"):
+            if self.journal is None:
+                return "판단 기록이 꺼져 있어 요약을 만들 수 없어요.", None
+            text = dl.build_digest(self.journal, chat_id)
+            return (text or f"지난 {dl.DIGEST_HOURS_BACK}시간 동안 이 채팅으로 보낸 속보가 없어요."), None
+        v = dl.parse_digest(a)
+        if v is None:
+            return "요약 받을 시각을 숫자로 알려 주세요. 예: /digest 8 20, 끄기: /digest 끄기", None
+        if self.prefs:
+            self.prefs.set(key, v)
+        return dl.describe_digest(v), None
+
+    # ---- /why: 왜 안 왔는지 -------------------------------------------------
+    def why(self, chat_id, keyword: str) -> tuple[str, dict | None]:
+        keyword = " ".join(parse_keywords(keyword)) or keyword.strip()
+        if not keyword:
+            return ("어떤 속보가 궁금한지 키워드를 붙여 주세요. 예: /why 손흥민\n"
+                    "최근 24시간 동안 그 말이 제목에 든 기사를 왜 보냈는지, 왜 안 보냈는지 알려 드려요."), None
+        if self.journal is None:
+            return "판단 기록이 꺼져 있어 확인할 수 없어요.", None
+        found, unjudged = self.journal.search(keyword, chat_id, hours=WHY_HOURS)
+        if not found and not unjudged:
+            return (f"최근 {WHY_HOURS}시간 동안 모은 기사 중 제목에 '{keyword}'이(가) 들어간 기사가 없어요.\n"
+                    "봇이 보는 언론사 피드에 아직 안 올라왔거나 제목에 다른 말이 쓰였을 수 있어요. "
+                    "더 짧은 키워드로 다시 물어봐 주세요."), None
+        lines = [f"제목에 '{keyword}'이(가) 든 최근 기사예요."]
+        buttons = []
+        for i, (d, mine) in enumerate(found, 1):
+            lines.append(f"\n{i}. {d.title} ({d.source} {_hm(d.published)})")
+            target = d
+            if d.verdict == "sent" or d.reason == "grouped":
+                if mine is None:
+                    lines.append(f"→ {d.explain()}. 다만 이 채팅으로 보낸 기록은 없어요 (받는 목록에 없었거나 봇 업데이트 전).")
+                    continue
+                if mine.verdict == "sent":
+                    lines.append(f"→ {d.explain() if d.reason == 'grouped' else '이 채팅으로 보냈어요'} "
+                                 f"({_hm(mine.at)})")
+                    continue
+                target = mine
+            lines.append(f"→ 안 보냄: {target.explain()}")
+            if target.reason in AI_REASONS or target.reason == "category":
+                buttons.append({"text": f"📮 {i}번 놓친 속보로 신고", "callback_data": f"fb:miss:{target.id}"})
+        for title, source, _link, _published in unjudged:
+            lines.append(f"\n· {title} ({source})\n→ 안 보냄: {REASONS['startup']}")
+        if buttons:
+            lines.append("\n판단이 틀렸으면 아래 버튼으로 알려 주세요. 다음 AI 판단에 예시로 들어가요.")
+        kb = {"inline_keyboard": [buttons[i:i + 2] for i in range(0, len(buttons), 2)]} if buttons else None
+        return "\n".join(lines), kb
+
+    # ---- 오판 신고 -----------------------------------------------------------
+    def report_duplicate(self, chat_id, user: dict, event_id: int, message_text: str) -> str:
+        if self.journal is None:
+            return "신고 기록이 꺼져 있어요."
+        first = (message_text or "").split("\n", 1)[0].strip()
+        m = re.match(r"^\[([^\]]+)\]\s*(.*)$", first)
+        label, core = (m.group(1), m.group(2)) if m else ("", first)
+        if label == "후속":
+            cores = self.journal.event_cores(event_id)
+            compared = cores[:cores.index(core)] if core in cores else [c for c in cores if c != core]
+            reason = "followup"
+        else:
+            sent = self.journal.recent_sent(chat_id, exclude_event=event_id)
+            compared = sorted(sent, key=lambda t: similarity(t, core), reverse=True)[:1]
+            reason = "correction" if label == "정정" else "breaking"
+        ok = self.journal.add_feedback(chat_id=chat_id, user_id=user.get("id", ""), kind="duplicate",
+                                       user_name=user.get("first_name", "") or user.get("username", ""),
+                                       reason=reason, core=core, compared=compared)
+        return "중복으로 신고했어요. 비슷한 소식은 AI가 참고해 거를게요." if ok else "이미 신고한 속보예요."
+
+    def report_missed(self, chat_id, user: dict, decision_id: int) -> str:
+        if self.journal is None:
+            return "신고 기록이 꺼져 있어요."
+        d = self.journal.get(decision_id)
+        if d is None:
+            return "기록이 오래돼 찾지 못했어요."
+        compared = self.journal.event_cores(d.event_id) if d.reason in AI_REASONS else []
+        ok = self.journal.add_feedback(chat_id=chat_id, user_id=user.get("id", ""), kind="missed",
+                                       user_name=user.get("first_name", "") or user.get("username", ""),
+                                       reason=d.reason, core=d.core or d.title, compared=compared)
+        if not ok:
+            return "이미 신고한 속보예요."
+        if d.reason == "category":
+            return "놓친 속보로 신고했어요. 분야 분류가 틀렸는지 모아 볼게요."
+        return "놓친 속보로 신고했어요. 비슷한 경우 AI가 참고해 보낼게요."
+
+    def feedback_view(self) -> tuple[str, None]:
+        if self.journal is None:
+            return "신고 기록이 꺼져 있어요.", None
+        counts = self.journal.feedback_counts()
+        items = self.journal.recent_feedback()
+        if not items:
+            return ("최근 7일 동안 들어온 오판 신고가 없어요.\n"
+                    "속보 아래 [🔁 이미 받은 소식이에요] 버튼이나 /why 답의 [📮 놓친 속보로 신고] 버튼으로 신고할 수 있어요."), None
+        lines = [f"최근 7일 오판 신고: 중복 {counts.get('duplicate', 0)}건, 놓침 {counts.get('missed', 0)}건", ""]
+        for f in items:
+            kind = "중복" if f["kind"] == "duplicate" else "놓침"
+            why = f" ({REASONS.get(f['reason'], '')})" if f["kind"] == "missed" and f["reason"] in REASONS else ""
+            lines.append(f"• {f['at'].astimezone(dl.KST):%m/%d %H:%M} {kind}{why}: {f['core']}")
+            if f["compared"]:
+                lines.append(f"   비교한 속보: {f['compared'][0]}")
+        lines.append("\n신고는 서버의 sokbo.db(feedback 표)에 쌓이고, 최근 신고는 AI가 같은 소식·새 사실을 "
+                     "판단할 때 예시로 함께 봐요.")
+        return "\n".join(lines), None
+
     def welcome(self, chat_id) -> str:
         if str(chat_id) in self.chat_ids():
             return "안녕하세요! 이 채팅으로 속보를 보내고 있어요.\n\n" + HELP_TEXT
@@ -298,19 +669,34 @@ class Responder:
                 return self.mute_view(chat_id)
             return self.mute(chat_id, parse_keywords(arg))
         if cmd == "recent" or (not cmd and text.startswith("최근")):
-            items = list(self.recent())[::-1][:3]
-            if not items:
-                return "아직 보낸 속보가 없어요. 새 속보가 나오면 바로 알려 드릴게요.", None
-            return "\n\n".join(m.render() for m in items), None
+            return self.recent_view(chat_id), None
         if cmd == "start":
             return self.welcome(chat_id), None
-        if cmd == "help":
+        if cmd in ("help", "도움말"):
             return HELP_TEXT, None
+        if cmd in ("watch", "관심"):
+            if arg.strip() in ("목록", "보기", "리스트"):
+                return self.watch_view(chat_id)
+            return self.watch(chat_id, parse_keywords(arg))
+        if cmd in ("unwatch", "관심해제"):
+            return self.unwatch(chat_id, parse_keywords(arg))
+        if cmd in ("quiet", "방해금지"):
+            return self.quiet(chat_id, arg)
+        if cmd in ("digest", "요약"):
+            return self.digest(chat_id, arg)
+        if cmd in ("why", "왜"):
+            return self.why(chat_id, arg)
+        if cmd in ("feedback", "신고"):
+            return self.feedback_view()
         if not cmd and free_text:
-            intent = parse_intent(text, self.llm)
+            routed = self.route(text)
+            if routed:
+                return self.on_text(chat_id, "/" + " ".join(x for x in routed if x))
+            intent = parse_intent(text)  # 규칙만 (AI에게는 route에서 이미 물었다)
             if intent:
                 action, kws = intent
-                return self.mute(chat_id, kws) if action == "add" else self.unmute(chat_id, kws)
+                return {"add": self.mute, "remove": self.unmute, "watch": self.watch,
+                        "unwatch": self.unwatch}[action](chat_id, kws)
         return None  # 그 밖의 대화에는 답하지 않는다 (그룹에서 시끄럽지 않게)
 
 
@@ -332,10 +718,18 @@ class UpdateListener:
             m = q.get("message") or {}
             chat_id = (m.get("chat") or {}).get("id")
             data = q.get("data", "")
-            if chat_id is None or not data.startswith(("cat:", "unmute:")):
+            if chat_id is None or not data.startswith(("cat:", "unmute:", "unwatch:", "fb:")):
                 self.api.answer_callback(q["id"])
                 return
-            if data.startswith("unmute:"):
+            if data.startswith("fb:"):
+                self.on_feedback(q, chat_id, m, data)
+                return
+            if data.startswith("unwatch:"):
+                try:
+                    text, kb = self.responder.unwatch_index(chat_id, int(data[8:]))
+                except ValueError:
+                    text, kb = self.responder.watch_view(chat_id)
+            elif data.startswith("unmute:"):
                 try:
                     text, kb = self.responder.unmute_index(chat_id, int(data[7:]))
                 except ValueError:
@@ -376,6 +770,25 @@ class UpdateListener:
             r = (HELP_TEXT, None)  # 1:1 채팅에서는 모르는 말에 도움말로 답한다
         if r:
             self.api.send_message(cid, r[0], r[1])
+
+    def on_feedback(self, q: dict, chat_id, m: dict, data: str) -> None:
+        _, kind, ref = (data.split(":", 2) + ["", ""])[:3]
+        try:
+            num = int(ref)
+        except ValueError:
+            self.api.answer_callback(q["id"])
+            return
+        user = q.get("from") or {}
+        if kind == "dup":
+            text = self.responder.report_duplicate(chat_id, user, num, m.get("text", ""))
+            done = {"inline_keyboard": [[{"text": "✅ 중복 신고됨", "callback_data": data}]]}
+            try:
+                self.api.edit_markup(chat_id, m["message_id"], done)
+            except (TelegramError, KeyError) as e:
+                log.info("신고 버튼 바꾸기 실패: %s", e)
+        else:
+            text = self.responder.report_missed(chat_id, user, num)
+        self.api.answer_callback(q["id"], text)
 
     def poll_once(self) -> None:
         for u in self.api.get_updates(self.offset):

@@ -16,7 +16,7 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from .classify import CONDITIONAL, CORRECTION, FOLLOWUP, SEND, classify
+from .classify import CONDITIONAL, CORRECTION, EXCLUDE, FOLLOWUP, SEND, classify
 from .events import EventStore, similarity
 from .models import Article
 
@@ -64,31 +64,49 @@ def _label(tags: list[str], category: str) -> str:
 
 
 class Pipeline:
-    def __init__(self, events: EventStore, rules: dict | None = None, categorize=None):
+    def __init__(self, events: EventStore, rules: dict | None = None, categorize=None, journal=None):
         self.rules = {**DEFAULT_RULES, **(rules or {})}
+        self.journal = journal        # 선택: sokbo.journal.Journal (판단 기록, /why 에 씀)
+        self.last_new_info_by_ai = False
         self.categorize = categorize  # 선택: 제목 → 분야 (sokbo.category.Categorizer)
         self.events = events
         self.events.threshold = self.rules["same_event_threshold"]
         self.events.window = timedelta(hours=self.rules["event_window_hours"])
 
     def accept(self, a: Article, now: datetime):
+        c, published, reason, _ = self.check(a, now)
+        return None if reason else (c, published)
+
+    def check(self, a: Article, now: datetime):
+        """(분류, 발행 시각, 거른 이유 코드 또는 "", 설명)."""
         c = classify(a.title)
-        if c.category == CONDITIONAL and not set(c.label_tags) & set(self.rules["conditional_send"]):
-            return None
-        if c.category not in (SEND, CONDITIONAL, CORRECTION, FOLLOWUP) or not c.core:
-            return None
         published = a.published or a.collected_at
-        if now - published > timedelta(hours=self.rules["max_age_hours"]):
-            return None
-        return c, published
+        if c.category == CONDITIONAL and not set(c.label_tags) & set(self.rules["conditional_send"]):
+            return c, published, "conditional", "/".join(c.label_tags)
+        if c.category == EXCLUDE:
+            return c, published, "excluded", "/".join(c.tags)
+        if c.category not in (SEND, CONDITIONAL, CORRECTION, FOLLOWUP) or not c.core:
+            return c, published, "label", ""
+        age = now - published
+        if age > timedelta(hours=self.rules["max_age_hours"]):
+            return c, published, "old", f"{age.total_seconds() / 3600:.0f}시간 전 기사"
+        return c, published, "", ""
+
+    def _note(self, a: Article, published, verdict: str, reason: str, detail: str = "", core: str = "",
+              event_id: int = 0, now: datetime | None = None) -> None:
+        if self.journal is not None:
+            self.journal.record(title=a.title, core=core, source=a.source, link=a.link, published=published,
+                                verdict=verdict, reason=reason, detail=detail, event_id=event_id, now=now)
 
     def has_new_info(self, ev, core: str) -> bool:
         """후속 기사에 아직 보내지 않은 사실이 있는지. LLM이 답하지 못하면 글자·숫자 비교로 정한다."""
+        self.last_new_info_by_ai = False
         new_number = ev.has_new_number(core)
         if not new_number and ev.best_match(core) >= self.rules["new_content_threshold"]:
             return False
         answer = self.events.llm.has_new_info(core, ev.sent_cores) if self.events.llm else None
         if answer is not None:
+            self.last_new_info_by_ai = True
             log.info("AI 판단: 후속 %s: %s", "보냄" if answer else "새 사실 없어 안 보냄", core)
             return answer
         return new_number or ev.coverage(core) < self.rules["covered_threshold"]
@@ -97,9 +115,11 @@ class Pipeline:
         now = now or datetime.now().astimezone()
         accepted = []
         for a in articles:
-            r = self.accept(a, now)
-            if r:
-                accepted.append((a, *r))
+            c, published, reason, detail = self.check(a, now)
+            if reason:
+                self._note(a, published, "skip", reason, detail, c.core, now=now)
+            else:
+                accepted.append((a, c, published))
         # 먼저 나온 기사가 대표가 되도록 발행 시각, 출처 우선순위 순으로 처리
         accepted.sort(key=lambda x: (x[2], x[0].priority))
 
@@ -109,6 +129,7 @@ class Pipeline:
             ev, _ = self.events.find(c.core, now, followup=c.is_followup or c.category in (CORRECTION, FOLLOWUP))
             if ev is None:
                 if c.category in (CORRECTION, FOLLOWUP):
+                    self._note(a, published, "skip", "followup_unsent", core=c.core, now=now)
                     continue  # 보낸 적 없는 사건의 정정·(종합)은 속보로 보내지 않는다
                 cat = self.categorize(c.core) if self.categorize else ""
                 ev = self.events.create(c.core, a.source, a.link, published, now, category=cat)
@@ -116,6 +137,7 @@ class Pipeline:
                               event_id=ev.id, category=cat)
                 pending[ev.id] = msg
                 messages.append(msg)
+                self._note(a, published, "sent", "sent", msg.label, c.core, ev.id, now)
                 continue
 
             if a.source not in ev.sources:
@@ -123,15 +145,28 @@ class Pipeline:
                 if ev.id in pending:
                     pending[ev.id].others = len(ev.sources) - 1
 
+            by = "AI 판단" if self.events.last_by_ai else "제목 비교"
+            sent_before = f"{by}, 보낸 속보: {ev.sent_cores[0]}"
             new_content = ev.best_match(c.core) < self.rules["new_content_threshold"]
             if c.category == CORRECTION and new_content:
                 prev = max(ev.sent_cores, key=lambda s: similarity(s, c.core))
                 messages.append(Message("correction", "[정정]", c.core, a.source, 0, published, a.link,
                                         previous=prev, event_id=ev.id, category=ev.category))
                 ev.sent_cores.append(c.core)
-            elif c.is_followup and ev.id not in pending and self.has_new_info(ev, c.core):
-                messages.append(Message("followup", "[후속]", c.core, a.source, 0, published, a.link,
-                                        event_id=ev.id, category=ev.category))
-                ev.sent_cores.append(c.core)
+                self._note(a, published, "sent", "sent", "[정정]", c.core, ev.id, now)
+            elif c.is_followup and ev.id not in pending:
+                if self.has_new_info(ev, c.core):
+                    messages.append(Message("followup", "[후속]", c.core, a.source, 0, published, a.link,
+                                            event_id=ev.id, category=ev.category))
+                    self._note(a, published, "sent", "sent", "[후속]", c.core, ev.id, now)
+                    ev.sent_cores.append(c.core)
+                else:
+                    self._note(a, published, "skip", "no_new_info",
+                               ("AI 판단" if self.last_new_info_by_ai else "제목 비교") + f", 보낸 속보: {ev.sent_cores[-1]}",
+                               c.core, ev.id, now)
+            elif ev.id in pending:
+                self._note(a, published, "skip", "grouped", f"대표: {pending[ev.id].source}", c.core, ev.id, now)
+            else:
+                self._note(a, published, "skip", "duplicate", sent_before, c.core, ev.id, now)
             self.events.save(ev, now)
         return messages

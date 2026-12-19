@@ -59,6 +59,20 @@ class LLMClient:
         self.daily_limit, self.timeout = daily_limit, timeout
         self._day, self._count = date.today(), 0
         self._fail, self._paused_until = 0, 0.0
+        self.examples = None  # 선택: purpose → 사용자가 신고한 사례 목록 (Journal.examples). 지시문 끝에 붙인다
+
+    def _with_examples(self, prompt: str, purpose: str) -> str:
+        if not self.examples:
+            return prompt
+        try:
+            cases = self.examples(purpose)
+        except Exception as e:  # 신고 사례를 못 읽어도 판단은 계속한다
+            log.warning("오판 신고 사례 읽기 실패: %s", e)
+            return prompt
+        if not cases:
+            return prompt
+        return prompt + "\n\n사용자가 봇의 판단을 바로잡은 최근 사례다. 비슷한 경우 이 기준을 따르라:\n" + \
+            "\n".join(f"- {c}" for c in cases)
 
     @classmethod
     def from_env(cls) -> "LLMClient | None":
@@ -113,12 +127,12 @@ class LLMClient:
     def has_new_info(self, core: str, sent: list[str]) -> bool | None:
         """새 제목에 이미 보낸 제목들에 없는 새 사실이 있는지. 판단하지 못하면 None."""
         lines = "\n".join(f"- {s}" for s in sent)
-        return self._ask_bool(NEW_INFO_PROMPT, f"이미 보낸 제목:\n{lines}\n\n새 제목: {core}", "new")
+        return self._ask_bool(self._with_examples(NEW_INFO_PROMPT, "new_info"), f"이미 보낸 제목:\n{lines}\n\n새 제목: {core}", "new")
 
     def already_sent(self, core: str, sent: list[str]) -> int | None:
         """새 속보의 소식이 이미 담긴 제목의 순번(1부터). 없으면 0, 판단하지 못하면 None."""
         lines = "\n".join(f"{i}: {s}" for i, s in enumerate(sent, 1))
-        n = self._ask(ALREADY_SENT_PROMPT, f"보낸 속보:\n{lines}\n\n새 속보: {core}", "same")
+        n = self._ask(self._with_examples(ALREADY_SENT_PROMPT, "already_sent"), f"보낸 속보:\n{lines}\n\n새 속보: {core}", "same")
         if isinstance(n, bool) or not isinstance(n, int) or not 0 <= n <= len(sent):
             return None
         return n

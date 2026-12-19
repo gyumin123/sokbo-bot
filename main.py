@@ -23,7 +23,9 @@ sys.path.insert(0, str(ROOT))
 from sokbo.category import Categorizer, RoomPrefs, default_categories  # noqa: E402
 from sokbo.collector import collect_new, load_config  # noqa: E402
 from sokbo.env import load_env  # noqa: E402
+from sokbo.delivery import Delivery  # noqa: E402
 from sokbo.events import EventStore  # noqa: E402
+from sokbo.journal import Journal  # noqa: E402
 from sokbo.llm import LLMClient  # noqa: E402
 from sokbo.mute import MuteFilter  # noqa: E402
 from sokbo.pipeline import Pipeline  # noqa: E402
@@ -61,7 +63,7 @@ def start_kakao_listener(senders, prefs=None, llm=None) -> None:
     GatewayListener(token, Responder(lambda: kakao.recent if kakao else [], prefs, llm=llm), on_event).start()
 
 
-def start_telegram_listener(senders, prefs=None, llm=None) -> None:
+def start_telegram_listener(senders, prefs=None, llm=None, journal=None) -> None:
     """텔레그램 봇이 /category·/recent 명령과 분야 버튼에 답하도록 롱폴링을 켠다 (TELEGRAM_LISTEN=0 이면 끔)."""
     import os
     from sokbo.telegram_bot import Responder, TelegramAPI, TelegramSender, UpdateListener
@@ -71,7 +73,8 @@ def start_telegram_listener(senders, prefs=None, llm=None) -> None:
     tg = next((s for s in senders if isinstance(s, TelegramSender)), None)
     if tg is None:  # feeds.json senders에 telegram이 없거나 채팅 ID가 없으면 답장도 켜지 않는다
         return
-    UpdateListener(TelegramAPI(token), Responder(lambda: tg.recent, prefs, lambda: tg.chat_ids, llm=llm)).start()
+    UpdateListener(TelegramAPI(token), Responder(lambda: tg.recent, prefs, lambda: tg.chat_ids, llm=llm,
+                                                 journal=journal)).start()
 
 
 def main() -> None:
@@ -99,11 +102,16 @@ def main() -> None:
     if config.get("interval_seconds"):
         args.interval = int(config["interval_seconds"])
     prefs = RoomPrefs(ROOT / "room_prefs.json")
-    pipeline = Pipeline(EventStore(store.db, llm=llm), config.get("rules"), categorize=Categorizer(llm))
+    journal = Journal(args.db)      # 판단 기록(/why)과 오판 신고
+    if llm:
+        llm.examples = journal.examples  # 최근 오판 신고를 AI 판단 예시로 함께 보여 준다
+    pipeline = Pipeline(EventStore(store.db, llm=llm), config.get("rules"), categorize=Categorizer(llm),
+                        journal=journal)
     logging.info("분야 분류: %s, 기본으로 받는 분야: %s", "LLM" if llm else "키워드 규칙",
                  ", ".join(default_categories()) or "전체")
     senders = build_senders(["console"] if args.check else config.get("senders", ["console", "file"]), ROOT,
-                            prefs=prefs, mute_filter=MuteFilter(llm))
+                            prefs=prefs, mute_filter=MuteFilter(llm), journal=journal,
+                            delivery=Delivery(args.db))
 
     if args.once:
         n, m = run_once(config, store, pipeline, senders, raw=args.raw)
@@ -111,7 +119,7 @@ def main() -> None:
         return
 
     start_kakao_listener(senders, prefs, llm)
-    start_telegram_listener(senders, prefs, llm)
+    start_telegram_listener(senders, prefs, llm, journal)
 
     # 처음 실행 때는 이미 올라와 있던 기사를 쏟아내지 않도록 기록만 한다.
     n, _ = run_once(config, store, pipeline, senders, silent=True)
@@ -122,8 +130,12 @@ def main() -> None:
             n, m = run_once(config, store, pipeline, senders)
             if n:
                 logging.info("새 기사 %d건, 발송 %d건", n, m)
+            for s in senders:  # 방해 금지 끝난 채팅에 모아 둔 속보, 요약 시각이면 요약
+                if hasattr(s, "tick"):
+                    s.tick()
             store.prune()
             pipeline.events.prune(datetime.now().astimezone())
+            journal.prune()
         except Exception:
             logging.exception("수집 루프 오류 (다음 주기에 재시도)")
 
