@@ -117,7 +117,7 @@ class TelegramMuteTest(unittest.TestCase):
 
     def test_listener_private_group_and_button(self):
         p, api = prefs(), FakeAPI()
-        lis = UpdateListener(api, Responder(prefs=p))
+        lis = UpdateListener(api, Responder(prefs=p, chat_ids=lambda: ["5", "-7"]))
         lis.username, lis.bot_id = "sokbo_bot", 999
         lis.handle({"update_id": 1, "message": {"chat": {"id": 5, "type": "private"}, "text": "트럼프 소식 그만"}})
         lis.handle({"update_id": 2, "message": {"chat": {"id": -7, "type": "group"}, "text": "트럼프 소식 그만"}})

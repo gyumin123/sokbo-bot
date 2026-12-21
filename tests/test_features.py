@@ -127,7 +127,7 @@ class RouteTest(unittest.TestCase):
     def test_group_mention(self):
         feed(self.store, self.pipe, self.sender, art("[속보] 첫 소식 발표"))
         api = FakeAPI()
-        lis = UpdateListener(api, Responder(prefs=self.prefs, journal=self.journal))
+        lis = UpdateListener(api, Responder(prefs=self.prefs, journal=self.journal, chat_ids=lambda: ["111"]))
         lis.username = "haeni_sokbo_bot"
         lis.handle({"update_id": 1, "message": {"chat": {"id": 111, "type": "group"}, "text": "최근기사보여줘"}})
         self.assertIn("첫 소식", api.sent[0][1])  # 받기만 하면 '최근'으로 시작하는 말은 그룹에서도 답한다
@@ -151,7 +151,8 @@ class RouteTest(unittest.TestCase):
                 return '{"action": "recent", "arg": ""}'
         feed(self.store, self.pipe, self.sender, art("[속보] 첫 소식 발표"))
         api = FakeAPI()
-        lis = UpdateListener(api, Responder(prefs=self.prefs, journal=self.journal, llm=LLM()))
+        lis = UpdateListener(api, Responder(prefs=self.prefs, journal=self.journal, llm=LLM(),
+                                            chat_ids=lambda: ["111"]))
         lis.username, lis.bot_id = "haeni_sokbo_bot", 999
         g = {"id": 111, "type": "supergroup"}
         lis.handle({"update_id": 1, "message": {"message_id": 1, "chat": g, "text": "너가 할 수 있는거 보여줘"}})
@@ -225,7 +226,7 @@ class WhyTest(unittest.TestCase):
         self.assertIn("들어간 기사가 없어요", text)
         self.store.add_new([art("[속보] 시작 때 있던 기사")])  # 시작할 때는 기록만 한다
         text, _ = self.r.on_text(111, "왜 시작 때 있던 소식 안 와?", free_text=True)
-        self.assertIn("다시 켜질 때", text)
+        self.assertIn("처음 켰을 때", text)
         self.assertIn("키워드를 붙여", self.r.on_text(111, "/why")[0])
 
 
