@@ -45,6 +45,7 @@ def collect_all(config: dict) -> list[Article]:
 
 
 def collect_new(config: dict, store: Store) -> list[Article]:
-    new = store.add_new(collect_all(config))
+    """처음 보는 기사 (아직 기록하지 않음: 처리·발송 뒤 store.mark_seen 으로 기록한다)."""
+    new = store.unseen(collect_all(config))
     new.sort(key=lambda a: (a.published is None, a.published))
     return new

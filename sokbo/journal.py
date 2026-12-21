@@ -54,7 +54,7 @@ REASONS = {
     "category": "이 채팅에서 꺼 둔 분야예요",
     "muted": "이 채팅에서 받지 않기로 한 키워드에 걸렸어요",
     "failed": "보내려다 텔레그램 오류로 실패했어요",
-    "startup": "봇이 다시 켜질 때(업데이트 등) 이미 올라와 있던 기사라 기록만 하고 보내지 않았어요",
+    "startup": "봇을 처음 켰을 때 이미 올라와 있던 기사이거나 판단 기록이 없는 기사라 보내지 않았어요",
 }
 AI_REASONS = ("duplicate", "no_new_info")  # AI(또는 제목 비교)가 판단한 것: 신고가 판단 기준 예시가 된다
 
@@ -227,20 +227,28 @@ class Journal:
         log.info("오판 신고 (%s, %s): %s / 비교: %s", kind, reason or "-", core, compared or "-")
         return True
 
-    def recent_feedback(self, days: float = 7, limit: int = 10, now: datetime | None = None) -> list[dict]:
+    def recent_feedback(self, days: float = 7, limit: int = 10, now: datetime | None = None,
+                        chat_id=None) -> list[dict]:
+        """최근 신고. chat_id를 주면 그 채팅에서 들어온 것만."""
         now = now or datetime.now().astimezone()
+        where, args = "at >= ?", [(now - timedelta(days=days)).isoformat()]
+        if chat_id is not None:
+            where, args = where + " AND chat_id = ?", args + [str(chat_id)]
         with self.lock:
             rows = self.db.execute(
-                "SELECT at, chat_id, user_name, kind, reason, core, compared FROM feedback WHERE at >= ?"
-                " ORDER BY id DESC LIMIT ?", ((now - timedelta(days=days)).isoformat(), limit)).fetchall()
+                "SELECT at, chat_id, user_name, kind, reason, core, compared FROM feedback WHERE " + where +
+                " ORDER BY id DESC LIMIT ?", (*args, limit)).fetchall()
         return [dict(at=_dt(r[0]), chat_id=r[1], user_name=r[2], kind=r[3], reason=r[4], core=r[5],
                      compared=json.loads(r[6] or "[]")) for r in rows]
 
-    def feedback_counts(self, days: float = 7, now: datetime | None = None) -> dict[str, int]:
+    def feedback_counts(self, days: float = 7, now: datetime | None = None, chat_id=None) -> dict[str, int]:
         now = now or datetime.now().astimezone()
+        where, args = "at >= ?", [(now - timedelta(days=days)).isoformat()]
+        if chat_id is not None:
+            where, args = where + " AND chat_id = ?", args + [str(chat_id)]
         with self.lock:
-            rows = self.db.execute("SELECT kind, COUNT(*) FROM feedback WHERE at >= ? GROUP BY kind",
-                                   ((now - timedelta(days=days)).isoformat(),)).fetchall()
+            rows = self.db.execute("SELECT kind, COUNT(*) FROM feedback WHERE " + where + " GROUP BY kind",
+                                   args).fetchall()
         return dict(rows)
 
     def examples(self, purpose: str, limit: int = 6, days: float = 30) -> list[str]:

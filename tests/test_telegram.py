@@ -202,7 +202,7 @@ class ListenerTest(unittest.TestCase):
 
     def test_command_reply_and_offset(self):
         api = FakeAPI()
-        lis = UpdateListener(api, Responder(prefs=prefs()))
+        lis = UpdateListener(api, Responder(prefs=prefs(), chat_ids=lambda: ["-5"]))
         lis.handle({"update_id": 10, "message": {"chat": {"id": -5, "type": "group"}, "text": "/category 정치"}})
         self.assertEqual(lis.offset, 11)
         chat, text, kb = api.sent[0]
@@ -212,7 +212,7 @@ class ListenerTest(unittest.TestCase):
 
     def test_group_chatter_ignored_private_gets_help(self):
         api = FakeAPI()
-        lis = UpdateListener(api, Responder())
+        lis = UpdateListener(api, Responder(chat_ids=lambda: ["-5", "7"]))
         lis.handle({"update_id": 1, "message": {"chat": {"id": -5, "type": "group"}, "text": "ㅋㅋ"}})
         self.assertEqual(api.sent, [])
         lis.handle({"update_id": 2, "message": {"chat": {"id": 7, "type": "private"}, "text": "ㅋㅋ"}})
@@ -220,7 +220,7 @@ class ListenerTest(unittest.TestCase):
 
     def test_button_toggles_and_edits(self):
         api, p = FakeAPI(), prefs()
-        lis = UpdateListener(api, Responder(prefs=p))
+        lis = UpdateListener(api, Responder(prefs=p, chat_ids=lambda: ["111"]))
         lis.handle({"update_id": 3, "callback_query": {
             "id": "q1", "data": "cat:경제", "message": {"message_id": 42, "chat": {"id": 111}}}})
         self.assertEqual(p.get("tg:111"), ["경제"])
