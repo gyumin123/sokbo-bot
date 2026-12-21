@@ -163,6 +163,14 @@ class RetryTest(unittest.TestCase):
         self.assertEqual(s.delivery.due_retries(now=10 ** 10), [])
 
 
+class MigrateRetryTest(unittest.TestCase):
+    def test_move_chat_moves_retry_queue(self):
+        d = Delivery(os.path.join(tempfile.mkdtemp(), "t.db"))
+        d.add_retry("-5", "[속보] 가", now=0)
+        d.move_chat("-5", "-1005")
+        self.assertEqual([r["chat_id"] for r in d.due_retries(now=100)], ["-1005"])
+
+
 class QuietFlushTest(unittest.TestCase):
     def test_failed_flush_keeps_queue(self):
         api = RetryAPI(1, urllib.error.URLError("down"))
