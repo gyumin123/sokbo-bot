@@ -7,6 +7,8 @@ import sqlite3
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
+from . import guard
+
 log = logging.getLogger("sokbo.events")
 
 _NON_WORD = re.compile(r"[^0-9A-Za-z가-힣%.]+")
@@ -104,8 +106,16 @@ class EventStore:
     def find(self, core: str, now: datetime, followup: bool = False) -> tuple[Event | None, float]:
         """같은 사건을 찾는다. 후속·정정 기사는 제목이 길어지므로 포함도(0.6 이상)로도 인정한다."""
         self.last_by_ai = False
+        events = self.recent(now)
+        # 아직 마감을 안 보낸 증시가 있으면 새 소식으로 본다 (코스피와 코스닥 마감은 다른 소식)
+        if not followup and guard.unsent_close(core, [c for ev in events for c in ev.sent_cores]):
+            log.info("가드레일: 새 마감 소식이라 보냄: %s", core)
+            return None, 0.0
         scored = []
-        for ev in self.recent(now):
+        for ev in events:
+            # 지역·인물·회차·증시가 분명히 다르면 같은 사건으로 묶지 않는다
+            if all(guard.different(core, c) for c in ev.sent_cores):
+                continue
             s = ev.best_match(core)
             if followup:
                 s = max(s, max((containment(core, c) for c in ev.sent_cores), default=0.0) * self.threshold / 0.6)

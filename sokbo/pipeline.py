@@ -16,8 +16,9 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
+from . import guard
 from .classify import CONDITIONAL, CORRECTION, EXCLUDE, FOLLOWUP, SEND, classify
-from .events import EventStore, similarity
+from .events import EventStore, containment, similarity
 from .models import Article
 
 log = logging.getLogger("sokbo.pipeline")
@@ -68,6 +69,7 @@ class Pipeline:
         self.rules = {**DEFAULT_RULES, **(rules or {})}
         self.journal = journal        # 선택: sokbo.journal.Journal (판단 기록, /why 에 씀)
         self.last_new_info_by_ai = False
+        self._urgent_sent: set[int] = set()  # [긴급]을 이미 보낸 사건
         self.categorize = categorize  # 선택: 제목 → 분야 (sokbo.category.Categorizer)
         self.events = events
         self.events.threshold = self.rules["same_event_threshold"]
@@ -98,9 +100,18 @@ class Pipeline:
             self.journal.record(title=a.title, core=core, source=a.source, link=a.link, published=published,
                                 verdict=verdict, reason=reason, detail=detail, event_id=event_id, now=now)
 
+    def _related(self, ev, core: str, now: datetime) -> list[str]:
+        """이 사건과, 글자가 꽤 겹치는 다른 사건의 보낸 제목. 같은 변화를 사건마다 되풀이해 보내지 않으려는 것."""
+        return ev.sent_cores + [s for e in self.events.recent(now) if e.id != ev.id
+                                for s in e.sent_cores if containment(core, s) >= 0.4]
+
     def has_new_info(self, ev, core: str) -> bool:
         """후속 기사에 아직 보내지 않은 사실이 있는지. LLM이 답하지 못하면 글자·숫자 비교로 정한다."""
         self.last_new_info_by_ai = False
+        fact = guard.new_fact(core, ev.sent_cores)
+        if fact:
+            log.info("가드레일: 꼭 알릴 변화라 보냄 (%s): %s", fact, core)
+            return True
         new_number = ev.has_new_number(core)
         if not new_number and ev.best_match(core) >= self.rules["new_content_threshold"]:
             return False
@@ -133,6 +144,8 @@ class Pipeline:
                     continue  # 보낸 적 없는 사건의 정정·(종합)은 속보로 보내지 않는다
                 cat = self.categorize(c.core) if self.categorize else ""
                 ev = self.events.create(c.core, a.source, a.link, published, now, category=cat)
+                if "긴급" in "".join(c.tags):
+                    self._urgent_sent.add(ev.id)
                 msg = Message("breaking", _label(c.tags, c.category), c.core, a.source, 0, published, a.link,
                               event_id=ev.id, category=cat)
                 pending[ev.id] = msg
@@ -148,7 +161,9 @@ class Pipeline:
             by = "AI 판단" if self.events.last_by_ai else "제목 비교"
             sent_before = f"{by}, 보낸 속보: {ev.sent_cores[0]}"
             new_content = ev.best_match(c.core) < self.rules["new_content_threshold"]
-            if c.category == CORRECTION and new_content:
+            urgent = "긴급" in "".join(c.tags) and self.events.last_by_ai and ev.id not in self._urgent_sent
+            # 정정은 숫자 하나만 바뀌어도 보낸다
+            if c.category == CORRECTION and (new_content or ev.has_new_number(c.core)):
                 prev = max(ev.sent_cores, key=lambda s: similarity(s, c.core))
                 messages.append(Message("correction", "[정정]", c.core, a.source, 0, published, a.link,
                                         previous=prev, event_id=ev.id, category=ev.category))
@@ -164,6 +179,14 @@ class Pipeline:
                     self._note(a, published, "skip", "no_new_info",
                                ("AI 판단" if self.last_new_info_by_ai else "제목 비교") + f", 보낸 속보: {ev.sent_cores[-1]}",
                                c.core, ev.id, now)
+            elif (guard.new_fact(c.core, self._related(ev, c.core, now)) or urgent) and ev.id not in pending:
+                # AI가 이미 보낸 소식이라고 해도 사망자 증가·복구·첫 [긴급]은 보낸다
+                log.info("가드레일: 꼭 알릴 변화라 보냄 (%s): %s", "긴급" if urgent else "변화", c.core)
+                self._urgent_sent.add(ev.id)
+                messages.append(Message("followup", "[긴급]" if urgent else "[후속]", c.core, a.source, 0, published,
+                                        a.link, event_id=ev.id, category=ev.category))
+                self._note(a, published, "sent", "sent", "[긴급]" if urgent else "[후속]", c.core, ev.id, now)
+                ev.sent_cores.append(c.core)
             elif ev.id in pending:
                 self._note(a, published, "skip", "grouped", f"대표: {pending[ev.id].source}", c.core, ev.id, now)
             else:
