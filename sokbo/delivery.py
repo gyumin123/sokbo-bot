@@ -123,6 +123,12 @@ class Delivery:
                 self.db.commit()
         return [r[1] for r in rows]
 
+    def move_chat(self, old: str, new: str) -> None:
+        with self.lock:
+            self.db.execute("UPDATE quiet_queue SET chat_id=? WHERE chat_id=?", (new, old))
+            self.db.execute("UPDATE OR IGNORE digest_sent SET chat_id=? WHERE chat_id=?", (new, old))
+            self.db.commit()
+
     def mark_digest(self, chat_id, slot: str) -> bool:
         """이 시각 요약을 처음 보내는 거면 True (같은 시각에 두 번 보내지 않게)."""
         with self.lock:

@@ -149,6 +149,17 @@ class RoomPrefs:
                 self._data.pop(room, None)
             else:
                 self._data[room] = categories
-            tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(self._data, ensure_ascii=False, indent=1), encoding="utf-8")
-            tmp.replace(self.path)
+            self._write()
+
+    def move(self, old: str, new: str) -> None:
+        """방 키가 바뀌었을 때 분야·제외·관심·방해 금지·요약 설정을 새 키로 옮긴다 (새 키에 이미 있는 설정은 둔다)."""
+        with self._lock:
+            for key in [k for k in self._data if k == old or k.endswith(":" + old)]:
+                self._data.setdefault(key[:-len(old)] + new, self._data[key])
+                del self._data[key]
+            self._write()
+
+    def _write(self) -> None:
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self._data, ensure_ascii=False, indent=1), encoding="utf-8")
+        tmp.replace(self.path)

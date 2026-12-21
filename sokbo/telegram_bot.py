@@ -26,6 +26,7 @@ from . import delivery as dl
 from .mute import WATCH_KEY, WATCH_PROMPT, MuteFilter, MuteList, parse_intent, parse_keywords
 from .mute import describe as describe_mutes
 from .events import similarity
+from .env import replace_chat_id
 from .journal import AI_REASONS, REASONS
 from .pipeline import Message
 
@@ -285,6 +286,8 @@ class TelegramSender:
         self.journal = journal    # 선택: 채팅마다 보냈는지·왜 걸렀는지 기록 (/why, 요약)
         self.delivery = delivery  # 선택: 방해 금지 대기열·요약 기록 (sokbo.delivery.Delivery)
         self.outbox = None        # 선택: outbox.log 경로 (업데이트 전 발송분을 요약에 채울 때)
+        self.env_path = None      # 선택: .env 경로 (그룹 ID가 바뀌면 TELEGRAM_CHAT_ID를 고칠 때)
+        self._migrate_lock = threading.Lock()  # 발송 스레드와 답장 스레드가 함께 부른다
 
     @property
     def chat_id(self) -> str:  # 예전 코드·테스트 호환 (첫 번째 채팅)
@@ -310,19 +313,38 @@ class TelegramSender:
                                 published=msg.published, verdict=verdict, reason=reason, detail=detail,
                                 event_id=msg.event_id, chat_id=str(chat_id))
 
-    def _send_one(self, chat_id: str, text: str, markup: dict | None = None) -> None:
+    def migrate(self, old, new) -> bool:
+        """그룹이 슈퍼그룹으로 바뀌어 ID가 달라지면 받는 목록·.env·설정·기록을 새 ID로 옮긴다."""
+        old, new = str(old), str(new)
+        with self._migrate_lock:
+            if old not in self.chat_ids or old == new:  # 등록한 적 없는 그룹이거나 이미 옮김
+                return False
+            self.chat_ids = list(dict.fromkeys(new if c == old else c for c in self.chat_ids))
+            log.info("텔레그램 그룹 ID가 바뀌어 새 ID로 옮깁니다: %s → %s", old, new)
+            steps = [("설정", lambda: self.prefs and self.prefs.move(PREF_PREFIX + old, PREF_PREFIX + new)),
+                     ("발송 기록", lambda: self.journal and self.journal.move_chat(old, new)),
+                     ("대기열", lambda: self.delivery and self.delivery.move_chat(old, new)),
+                     (".env", lambda: self.env_path and replace_chat_id(self.env_path, old, new))]
+            for name, step in steps:  # 하나가 실패해도 나머지는 옮기고, 속보는 새 ID로 계속 보낸다
+                try:
+                    step()
+                except Exception as e:
+                    log.error("그룹 ID 옮기기 실패 (%s): %s. TELEGRAM_CHAT_ID의 %s 를 %s 로 직접 바꿔 주세요",
+                              name, e, old, new)
+            return True
+
+    def _send_one(self, chat_id: str, text: str, markup: dict | None = None) -> str:
+        """보내고, 실제로 보낸 채팅 ID를 돌려준다 (그룹 ID가 바뀌었으면 새 ID)."""
         try:
             self.api.send_message(chat_id, text, markup)
+            return chat_id
         except TelegramError as e:
             new_id = e.parameters.get("migrate_to_chat_id")
             if not new_id:
                 raise
-            # 그룹이 슈퍼그룹으로 바뀌었다: 이번 실행 동안은 새 ID로 보내고 .env 수정을 알린다
-            new_id = str(new_id)
-            log.warning("텔레그램 그룹 ID가 바뀌었습니다: .env의 TELEGRAM_CHAT_ID에서 %s 를 %s 로 바꿔 주세요",
-                        chat_id, new_id)
-            self.chat_ids = [new_id if c == chat_id else c for c in self.chat_ids]
-            self.api.send_message(new_id, text, markup)
+            self.migrate(chat_id, new_id)
+            self.api.send_message(str(new_id), text, markup)
+            return str(new_id)
 
     def send(self, msg: Message) -> None:
         text = msg.render()
@@ -349,7 +371,7 @@ class TelegramSender:
                 sent += 1
                 continue
             try:
-                self._send_one(cid, star + text, markup)
+                cid = self._send_one(cid, star + text, markup)
                 sent += 1
                 self._note(cid, msg, "sent", "sent", detail)
             except Exception as e:
@@ -735,11 +757,23 @@ class Responder:
         return None  # 그 밖의 대화에는 답하지 않는다 (그룹에서 시끄럽지 않게)
 
 
+def _migration(u: dict) -> tuple | None:
+    """그룹이 슈퍼그룹으로 바뀌었다는 알림이면 (예전 ID, 새 ID). 예전 그룹과 새 그룹 양쪽에서 온다."""
+    m = u.get("message") or {}
+    cid = (m.get("chat") or {}).get("id")
+    if m.get("migrate_to_chat_id"):
+        return cid, m["migrate_to_chat_id"]
+    if m.get("migrate_from_chat_id"):
+        return m["migrate_from_chat_id"], cid
+    return None
+
+
 class UpdateListener:
     """getUpdates 롱폴링으로 명령·버튼을 받아 답한다. 끊기면 다시 시도한다 (최대 60초 간격)."""
 
-    def __init__(self, api: TelegramAPI, responder: Responder):
+    def __init__(self, api: TelegramAPI, responder: Responder, on_migrate=None):
         self.api = api
+        self.on_migrate = on_migrate  # 선택: (예전 ID, 새 ID) → 그룹 ID가 바뀌었을 때 부른다
         self.responder = responder
         self.offset = 0
         self.username = ""   # 봇 사용자 이름 (그룹에서 @봇이름 으로 부른 말을 알아보는 데 씀)
@@ -787,6 +821,11 @@ class UpdateListener:
                     self.api.send_message(cid, self.responder.welcome(cid))
             return
         m = u.get("message")
+        moved = _migration(u)
+        if moved:
+            if self.on_migrate:
+                self.on_migrate(*moved)
+            return
         if not m or "text" not in m:
             return
         cid = m["chat"]["id"]
@@ -835,7 +874,8 @@ class UpdateListener:
         self.api.answer_callback(q["id"], text)
 
     def poll_once(self) -> None:
-        for u in self.api.get_updates(self.offset):
+        # 그룹 ID 변경을 먼저 처리해야 새 ID로 온 '추가됨' 알림에 "받는 목록에 없어요"라고 답하지 않는다
+        for u in sorted(self.api.get_updates(self.offset), key=lambda u: _migration(u) is None):
             try:
                 self.handle(u)
             except Exception:

@@ -44,6 +44,7 @@ def build_senders(names: list[str], root: Path, prefs=None, mute_filter=None, jo
             if os.environ.get("TELEGRAM_BOT_TOKEN") and os.environ.get("TELEGRAM_CHAT_ID"):
                 tg = TelegramSender(prefs=prefs, mute_filter=mute_filter, journal=journal, delivery=delivery)
                 tg.outbox = root / "outbox.log"
+                tg.env_path = root / ".env"
                 senders.append(tg)
             else:
                 log.warning("텔레그램 키가 없어 텔레그램 발송은 건너뜁니다")
