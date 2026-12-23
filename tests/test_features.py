@@ -76,7 +76,7 @@ class HelpTest(unittest.TestCase):
         for c in COMMANDS:
             if c["command"] != "help":
                 self.assertIn("/" + c["command"], HELP_TEXT)
-        for c in ("start", "category", "exclude", "include", "recent", "why", "feedback", "watch", "quiet", "digest"):
+        for c in ("start", "category", "exclude", "include", "recent", "why", "feedback", "watch", "quiet", "summary"):
             self.assertIn(c, [x["command"] for x in COMMANDS])
 
     def test_mute_sentence_still_mutes(self):
@@ -113,7 +113,7 @@ class RouteTest(unittest.TestCase):
         FileSender(path).send(msg("국회 예산안 통과", published=datetime.now().astimezone()))
         FileSender(path).send(msg("국회 예산안 통과…총 700조원", kind="followup", label="[후속]"))
         FileSender(path).send(msg("서울 대설특보 발령"))
-        text, _ = Responder(journal=self.journal, outbox=path).on_text(111, "/digest 지금")
+        text, _ = Responder(journal=self.journal, outbox=path).on_text(111, "/summary 지금")
         self.assertIn("지금까지 속보 요약", text)
         self.assertIn("소식 2개 · 속보 3건", text)
         self.assertIn("국회 예산안 통과</a> (연합뉴스", text)
@@ -121,7 +121,7 @@ class RouteTest(unittest.TestCase):
         self.assertIn('<a href="https://www.yna.co.kr/view/AKR1">', text)
         self.assertIn("업데이트 전 발송분", text)
         feed(self.store, self.pipe, self.sender, art("[속보] 업데이트 뒤 소식"))  # 기록이 생긴 뒤 발송분은 기록에서
-        text, _ = Responder(journal=self.journal, outbox=path).on_text(111, "/digest 지금")
+        text, _ = Responder(journal=self.journal, outbox=path).on_text(111, "/summary 지금")
         self.assertIn("업데이트 뒤 소식", text)
 
     def test_group_mention(self):
@@ -139,7 +139,8 @@ class RouteTest(unittest.TestCase):
         r = self.r
         self.assertIn("23시~7시", r.on_text(111, "방해금지 23시부터 7시까지 해줘", free_text=True)[0])
         self.assertIn("껐어요", r.on_text(111, "방해 금지 꺼줘", free_text=True)[0])
-        self.assertIn("7시, 21시", r.on_text(111, "요약은 7시랑 21시에 보내줘", free_text=True)[0])
+        r.on_text(111, "요약은 7시랑 21시에 보내줘", free_text=True)
+        self.assertEqual(self.prefs.get("digest:tg:111"), [7, 21])
         self.assertIn("꺼져 있어요", r.on_text(111, "요약 필요 없어", free_text=True)[0])
 
     def test_group_free_speech(self):
@@ -364,8 +365,6 @@ class QuietDigestTest(unittest.TestCase):
         self.assertTrue(dl.in_quiet([23, 7], datetime(2026, 12, 20, 1, 0, tzinfo=KST)))
         self.assertFalse(dl.in_quiet([23, 7], datetime(2026, 12, 20, 7, 0, tzinfo=KST)))
         self.assertTrue(dl.in_quiet([1, 5], datetime(2026, 12, 20, 3, 0, tzinfo=KST)))
-        self.assertEqual(dl.parse_digest("8 20"), [8, 20])
-        self.assertEqual(dl.parse_digest("끄기"), [])
         self.assertEqual(dl.default_digest_hours(), [8, 20])
 
     def test_quiet_holds_all_but_urgent_then_flushes(self):
@@ -384,14 +383,14 @@ class QuietDigestTest(unittest.TestCase):
         self.assertIn("껐어요", self.r.on_text(111, "/quiet 끄기")[0])
 
     def test_digest(self):
-        self.r.on_text(111, "/digest 끄기")
+        self.r.on_text(111, "/summary 끄기")
         feed(self.store, self.pipe, self.sender, art("[속보] 국회 예산안 통과"), art("[속보] 서울 대설특보 발령"))
         feed(self.store, self.pipe, self.sender, art("[2보] 국회 예산안 통과…총 700조원 규모", source="뉴시스"))
         now = datetime.now().astimezone(dl.KST)
         n = len(self.api.sent)
         self.sender.tick(now)
         self.assertEqual(len(self.api.sent), n)  # 꺼져 있음
-        self.r.on_text(111, f"/digest {now.hour}")
+        self.r.on_text(111, f"/summary {now.hour}")
         self.sender.tick(now)
         text = self.api.sent[-1][1]
         self.assertIn("속보 요약", text)
@@ -401,7 +400,7 @@ class QuietDigestTest(unittest.TestCase):
         self.assertIn("<a href=", text)
         self.sender.tick(now)
         self.assertEqual(len(self.api.sent), n + 1)  # 같은 시각에 한 번만
-        self.assertIn("속보 요약", self.r.on_text(111, "/digest 지금")[0])
+        self.assertIn("속보 요약", self.r.on_text(111, "/summary 지금")[0])
 
 
 if __name__ == "__main__":

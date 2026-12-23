@@ -23,6 +23,7 @@ from datetime import datetime
 
 from .category import CATEGORIES, RoomPrefs, apply_choice, default_categories, wanted
 from . import delivery as dl
+from . import summary as sm
 from .mute import WATCH_KEY, WATCH_PROMPT, MuteFilter, MuteList, parse_intent, parse_keywords
 from .mute import describe as describe_mutes
 from .events import similarity
@@ -46,7 +47,7 @@ COMMANDS = [
     {"command": "recent", "description": "최근 속보 3건 다시 보기"},
     {"command": "watch", "description": "꼭 받을 관심 키워드 (예: /watch 삼성전자)"},
     {"command": "quiet", "description": "방해 금지 시간 (예: /quiet 23-07)"},
-    {"command": "digest", "description": "아침·저녁 요약 시각 (예: /digest 8 20)"},
+    {"command": "summary", "description": "시간대를 정해 속보 요약 (예: /summary 9-18 18)"},
     {"command": "why", "description": "그 속보가 왜 안 왔는지 보기 (예: /why 손흥민)"},
     {"command": "feedback", "description": "모인 오판 신고 보기"},
 ]
@@ -63,8 +64,9 @@ HELP_TEXT = ("국내 언론사의 [속보]를 골라 이 채팅으로 바로 알
              "\"손흥민 소식은 이제 그만\", \"삼성전자 소식은 꼭 알려줘\"처럼 말로 해도 돼요.\n\n"
              "⏰ 시간 정하기\n"
              "/quiet 23-07 방해 금지 시간: 이때는 [긴급]만 바로 보내고 나머지는 끝나는 시각에 모아 보내요 (/quiet 끄기)\n"
-             "/digest 8 20 아침·저녁 요약: 그 시각에 지난 12시간 속보를 사건별 한 줄로 모아 보내요 "
-             "(/digest 지금, /digest 끄기)\n\n"
+             "/summary 9-18 → 그 시간대 속보를 지금 요약, /summary 9-18 18 → 매일 9시~18시 속보를 18시에 요약 "
+             "(/summary 로 보기·끄기)\n"
+             "\"매일 9시부터 18시까지 속보기사 18시에 요약해줘\"처럼 말해도 돼요.\n\n"
              "🔍 AI 판단 확인·바로잡기\n"
              "/why 키워드: 그 속보가 왜 안 왔는지 (같은 소식·새 사실 없음·분야·제외 키워드 등) 알려 드려요. "
              "\"손흥민 속보 왜 안 왔어?\"처럼 물어도 돼요.\n"
@@ -91,7 +93,7 @@ RECENT_RE = re.compile(r"(최근|방금|아까|오늘|지금까지|마지막).{0
 # 그룹에서 봇을 부르는 말 ("속보봇", "봇아", "봇,")
 CALL_RE = re.compile(r"^\s*(속보\s*봇|봇)\s*(아|야|님)?\s*[,!?~.]?\s+")
 ROUTE_ACTIONS = ("start", "help", "recent", "category", "exclude", "include", "watch", "unwatch",
-                 "why", "quiet", "digest", "feedback")
+                 "why", "quiet", "summary", "feedback")
 ROUTE_PROMPT = (
     "텔레그램 속보 알림 봇에게 사용자가 명령어 없이 한 말이 주어진다. 어떤 기능을 원하는지 골라라.\n"
     "- recent: 최근에 보낸 속보를 다시 보고 싶다 (예: '최근 기사 보여줘', '아까 뭐 왔어?')\n"
@@ -105,7 +107,9 @@ ROUTE_PROMPT = (
     "- unwatch: 꼭 받기로 한 주제를 풀겠다. arg에 키워드\n"
     "- why: 어떤 속보가 왜 안 왔는지 묻는다. arg에 키워드\n"
     "- quiet: 방해 금지 시간 정하기·끄기. arg는 '23-07' 같은 시각 범위, '끄기' 또는 빈 값\n"
-    "- digest: 아침·저녁 요약. arg는 '8 20' 같은 시각, '지금'(바로 요약 보기), '끄기' 또는 빈 값\n"
+    "- summary: 속보 요약. 24시간제로 arg를 쓴다. '9-18 19'(매일 9시~18시 속보를 19시에 요약), "
+    "'9-18'(그 시간대를 지금 요약), '3시간'(최근 3시간을 지금 요약), '8 20'(매일 그 시각에 지난 12시간 요약), "
+    "'지금', '끄기' 또는 빈 값(설정 보기)\n"
     "- feedback: 모인 오판 신고 보기\n"
     "- none: 그 밖의 말 (잡담, 봇과 상관없는 말)\n"
     "여러 키워드를 늘어놓으면 모두 arg에 쉼표로 넣는다 (예: 'ai, 삼성전자, 손흥민 관심키워드로' → watch, 'ai, 삼성전자, 손흥민'). "
@@ -311,7 +315,7 @@ class TelegramSender:
     def pref(self, key: str, chat_id):
         return self.prefs.get(key + PREF_PREFIX + str(chat_id)) if self.prefs else None
 
-    def digest_hours(self, chat_id) -> list[int]:
+    def summary_items(self, chat_id) -> list:
         saved = self.pref(dl.DIGEST_KEY, chat_id)
         return saved if saved is not None else dl.default_digest_hours()
 
@@ -450,14 +454,17 @@ class TelegramSender:
         if self.journal is None:
             return
         for cid in list(self.chat_ids):
-            if now.hour not in self.digest_hours(cid):
-                continue
-            if not self.delivery.mark_digest(cid, f"{now:%Y-%m-%d %H}"):
-                continue
-            text = dl.build_digest(self.journal, cid, now, outbox=self.outbox, llm=self.mute_filter.llm)
-            if text:
-                for part in dl.chunk_lines(text):
-                    self._try_send(cid, HTML(part))
+            for item in self.summary_items(cid):
+                at = sm.due(item, now)
+                if at is None or not self.delivery.mark_digest(cid, sm.slot(item, at)):
+                    continue
+                span = None if isinstance(item, int) else sm.window(item, at)
+                text = dl.build_digest(self.journal, cid, now, outbox=self.outbox, llm=self.mute_filter.llm, span=span)
+                if not text and span:  # 직접 등록한 시간대는 속보가 없었다는 것도 알려 준다
+                    text = f"🗞 <b>속보 요약</b> ({dl.describe_span(*span)})\n이 시간대에 보낸 속보가 없어요."
+                if text:
+                    for part in dl.chunk_lines(text):
+                        self._try_send(cid, HTML(part))
 
     def _try_send(self, cid, text: str) -> bool:
         try:
@@ -551,6 +558,12 @@ class Responder:
                 return "why", m.group("kw")
         if HELP_RE.search(text):
             return "help", ""
+        if "요약" in text and not re.search(r"방해\s*금지", text):
+            # 그룹에서 봇을 부르지 않은 말이면 속보 요약 이야기가 분명할 때만 답한다 ("회의록 요약해줘"는 넘김)
+            if use_llm or (re.search(r"속보|기사|뉴스|소식|^\s*(요약|지금|매일)", text)
+                           and sm.parse(text).kind != "error"):
+                return "summary", text
+            return "none", ""  # 뒤의 키워드 규칙("… 그만")에도 걸리지 않게
         if RECENT_RE.search(text):
             return "recent", ""
         if re.search(r"방해\s*금지", text):
@@ -558,11 +571,6 @@ class Responder:
                 return "quiet", "끄기"
             nums = re.findall(r"\d{1,2}", text)
             return "quiet", "-".join(nums[:2]) if len(nums) >= 2 else ""
-        if re.search(r"요약", text):
-            nums = re.findall(r"\d{1,2}", text)
-            if re.search(r"(끄|꺼|그만|필요\s*없|해제)", text):
-                return "digest", "끄기"
-            return "digest", " ".join(nums) if nums else ("지금" if re.search(r"(해|보여|줘|알려)", text) else "")
         if re.search(r"신고.{0,6}(목록|모아|보여|현황|몇)", text):
             return "feedback", ""
         if self.llm is not None and use_llm:
@@ -631,26 +639,79 @@ class Responder:
             return "방해 금지 시간을 껐어요. 이제 속보를 바로 보내요.", None
         return dl.describe_quiet(list(v)), None
 
-    def digest(self, chat_id, arg: str) -> tuple[str, None]:
-        key = dl.DIGEST_KEY + PREF_PREFIX + str(chat_id)
-        saved = self.prefs.get(key) if self.prefs else None
-        hours = saved if saved is not None else dl.default_digest_hours()
-        a = arg.strip()
-        if not a:
-            return dl.describe_digest(hours), None
-        if a in ("지금", "now", "보기"):
-            if self.journal is None:
-                return "판단 기록이 꺼져 있어 요약을 만들 수 없어요.", None
-            text = dl.build_digest(self.journal, chat_id, outbox=self.outbox, llm=self.llm, on_demand=True)
-            if text:
-                return HTML(dl.chunk_lines(text)[0]), None
-            return (text or f"지난 {dl.DIGEST_HOURS_BACK}시간 동안 이 채팅으로 보낸 속보가 없어요."), None
-        v = dl.parse_digest(a)
-        if v is None:
-            return "요약 받을 시각을 숫자로 알려 주세요. 예: /digest 8 20, 끄기: /digest 끄기", None
+    def _summary_items(self, chat_id) -> list:
+        saved = self.prefs.get(dl.DIGEST_KEY + PREF_PREFIX + str(chat_id)) if self.prefs else None
+        return saved if saved is not None else dl.default_digest_hours()
+
+    def _save_summary(self, chat_id, items: list) -> list:
+        items = sm.sort_items(items)
         if self.prefs:
-            self.prefs.set(key, v)
-        return dl.describe_digest(v), None
+            self.prefs.set(dl.DIGEST_KEY + PREF_PREFIX + str(chat_id), items)
+        return items
+
+    def summary(self, chat_id, arg: str) -> tuple[str, dict | None]:
+        req = sm.parse(arg)
+        items = self._summary_items(chat_id)
+        if req.kind == "error":
+            return f"{req.note}\n{sm.USAGE}", None
+        if req.kind == "show":
+            return sm.describe(items), sm.keyboard(items)
+        if req.kind == "now":
+            return self.summary_now(chat_id, req), None
+        if req.kind == "off":
+            return self.summary_off(chat_id, req, items)
+        new = sm.make_items(req)
+        if req.kind == "times":  # '8 20'은 지난 12시간 요약의 시각을 통째로 바꾸고, 시간대 요약은 그대로 둔다
+            kept = [it for it in items if not isinstance(it, int)]
+        else:
+            kept = items
+        merged = sm.sort_items(kept + new)
+        if len(merged) > sm.ITEM_MAX:
+            return f"요약은 {sm.ITEM_MAX}개까지 등록할 수 있어요. 안 쓰는 것을 먼저 꺼 주세요.", sm.keyboard(items)
+        items = self._save_summary(chat_id, merged)
+        lines = ["요약을 등록했어요."] + ["✅ " + sm.describe_item(it) for it in new]
+        if req.note:
+            lines.append(req.note)
+        others = [it for it in items if it not in new]
+        if others:
+            lines += ["", "함께 받는 요약"] + ["• " + sm.describe_item(it) for it in others]
+        lines += ["", "필요 없는 요약은 아래 버튼으로 꺼요."]
+        return "\n".join(lines), sm.keyboard(items)
+
+    def summary_now(self, chat_id, req) -> str:
+        if self.journal is None:
+            return "판단 기록이 꺼져 있어 요약을 만들 수 없어요."
+        now = dl.kst()
+        span = sm.now_window(*req.ranges[0], now, req.yesterday) if req.ranges else None
+        text = dl.build_digest(self.journal, chat_id, now, req.hours, outbox=self.outbox, llm=self.llm,
+                               on_demand=True, span=span)
+        if text:
+            return HTML(text)
+        when = dl.describe_span(*span) if span else f"지난 {req.hours:g}시간"
+        return f"{when} 동안 이 채팅으로 보낸 속보가 없어요."
+
+    def summary_off(self, chat_id, req, items: list) -> tuple[str, dict | None]:
+        if req.ranges:
+            gone = [it for it in items if not isinstance(it, int)
+                    and any(it[:2] == [a, b] and at in (None, it[2]) for a, b, at in req.ranges)]
+        elif req.times:
+            gone = [it for it in items if sm.send_minute(it) in req.times]
+        else:
+            gone = items
+        if (req.ranges or req.times) and not gone:
+            return "그 시각에 등록된 요약이 없어요.\n" + sm.describe(items), sm.keyboard(items)
+        items = self._save_summary(chat_id, [it for it in items if it not in gone])
+        if not items:
+            return "속보 요약을 모두 껐어요. 이제 요약은 꺼져 있어요.\n다시 받으려면 /summary 9-18 18 처럼 적어 주세요.", None
+        return "\n".join(["요약을 껐어요."] + ["❌ " + sm.describe_item(it) for it in gone]
+                         + ["", "계속 받는 요약"] + ["• " + sm.describe_item(it) for it in items]), sm.keyboard(items)
+
+    def summary_remove(self, chat_id, key: str) -> tuple[str, dict | None]:
+        """요약 끄기 버튼. 이미 꺼진 요약이면 지금 설정을 보여 준다."""
+        items = self._summary_items(chat_id)
+        if key in [sm.item_key(it) for it in items]:
+            items = self._save_summary(chat_id, [it for it in items if sm.item_key(it) != key])
+        return sm.describe(items), sm.keyboard(items)
 
     # ---- /why: 왜 안 왔는지 -------------------------------------------------
     def why(self, chat_id, keyword: str) -> tuple[str, dict | None]:
@@ -778,7 +839,7 @@ class Responder:
             if arg.strip() in ("목록", "보기", "리스트"):
                 return self.mute_view(chat_id)
             return self.mute(chat_id, parse_keywords(arg))
-        if cmd == "recent" or (not cmd and text.startswith("최근")):
+        if cmd == "recent" or (not cmd and text.startswith("최근") and "요약" not in text):
             return self.recent_view(chat_id), None
         if cmd == "start":
             return self.welcome(chat_id), None
@@ -792,8 +853,8 @@ class Responder:
             return self.unwatch(chat_id, parse_keywords(arg))
         if cmd in ("quiet", "방해금지"):
             return self.quiet(chat_id, arg)
-        if cmd in ("digest", "요약"):
-            return self.digest(chat_id, arg)
+        if cmd in ("summary", "요약", "digest"):  # digest: 예전 이름 (메뉴에는 없음)
+            return self.summary(chat_id, arg)
         if cmd in ("why", "왜"):
             return self.why(chat_id, arg)
         if cmd in ("feedback", "신고"):
@@ -840,7 +901,7 @@ class UpdateListener:
             m = q.get("message") or {}
             chat_id = (m.get("chat") or {}).get("id")
             data = q.get("data", "")
-            if (chat_id is None or not data.startswith(("cat:", "unmute:", "unwatch:", "fb:"))
+            if (chat_id is None or not data.startswith(("cat:", "unmute:", "unwatch:", "unsum:", "fb:"))
                     or not self.registered(chat_id)):
                 self.api.answer_callback(q["id"])
                 return
@@ -852,6 +913,8 @@ class UpdateListener:
                     text, kb = self.responder.unwatch_index(chat_id, int(data[8:]))
                 except ValueError:
                     text, kb = self.responder.watch_view(chat_id)
+            elif data.startswith("unsum:"):
+                text, kb = self.responder.summary_remove(chat_id, data[6:])
             elif data.startswith("unmute:"):
                 try:
                     text, kb = self.responder.unmute_index(chat_id, int(data[7:]))
@@ -914,7 +977,11 @@ class UpdateListener:
             r = ("무엇을 원하시는지 잘 모르겠어요. /help 로 할 수 있는 일을 볼 수 있어요.", None)
         if r:
             log.info("텔레그램 채팅 %s 요청 %r → %s", cid, text[:60], r[0].split("\n", 1)[0][:60])
-            self.api.send_message(cid, r[0], r[1], reply_to=m.get("message_id"))
+            if isinstance(r[0], HTML):  # 긴 요약은 태그가 잘리지 않게 줄 단위로 나눠 보낸다
+                for part in dl.chunk_lines(r[0]):
+                    self.api.send_message(cid, HTML(part), reply_to=m.get("message_id"))
+            else:
+                self.api.send_message(cid, r[0], r[1], reply_to=m.get("message_id"))
 
     def registered(self, chat_id) -> bool:
         """TELEGRAM_CHAT_ID(받는 목록)에 있는 채팅인지."""
