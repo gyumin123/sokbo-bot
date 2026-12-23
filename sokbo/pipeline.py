@@ -17,7 +17,7 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from . import guard
+from . import campus, guard
 from .classify import CONDITIONAL, CORRECTION, EXCLUDE, FOLLOWUP, SEND, classify
 from .events import EventStore, containment, similarity
 from .market import MarketDaily, items as market_items
@@ -118,6 +118,8 @@ class Pipeline:
         if fact:
             log.info("가드레일: 꼭 알릴 변화라 보냄 (%s): %s", fact, core)
             return True
+        if campus.keys(core):  # 학생총회 소식: 참석 인원만 바뀐 것은 새 사실이 아니다
+            return bool(campus.unsent(core, ev.sent_cores))
         new_number = ev.has_new_number(core)
         if not new_number and ev.best_match(core) >= self.rules["new_content_threshold"]:
             return False

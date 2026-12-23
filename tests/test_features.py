@@ -238,8 +238,8 @@ class FeedbackTest(unittest.TestCase):
 
     def test_button_on_message_and_duplicate_report(self):
         feed(self.store, self.pipe, self.sender, art("[속보] 뉴욕증시 하락 마감"))
-        feed(self.store, self.pipe, self.sender, art("[속보] 서울대 학생총회 정족수 1631명 충족"))
-        feed(self.store, self.pipe, self.sender, art("[속보] 서울대 학생총회 개의…계엄 후 2년만"))
+        feed(self.store, self.pipe, self.sender, art("[속보] '투표록 변조' 혐의 선관위 직원 구속…2명은 기각"))
+        feed(self.store, self.pipe, self.sender, art("[속보] '투표록 조작' 선관위 직원 구속…특검 수사는 중앙선관위 윗선으로"))
         chat, text, kb = self.api.sent[-1]
         data = kb["inline_keyboard"][0][0]["callback_data"]
         self.assertTrue(data.startswith("fb:dup:"))
@@ -250,7 +250,7 @@ class FeedbackTest(unittest.TestCase):
         self.assertIn("중복으로 신고", api.answered[0][1])
         self.assertIn("신고됨", json.dumps(api.markups[0][2], ensure_ascii=False))
         f = self.journal.recent_feedback()[0]
-        self.assertEqual((f["kind"], f["core"], f["compared"]), ("duplicate", "서울대 학생총회 개의…계엄 후 2년만", ["서울대 학생총회 정족수 1631명 충족"]))
+        self.assertEqual((f["kind"], f["core"], f["compared"]), ("duplicate", "'투표록 조작' 선관위 직원 구속…특검 수사는 중앙선관위 윗선으로", ["'투표록 변조' 혐의 선관위 직원 구속…2명은 기각"]))
         lis.handle({"update_id": 2, "callback_query": {"id": "q2", "data": data, "from": {"id": 5},
                                                        "message": {"message_id": 9, "chat": {"id": 111}, "text": text}}})
         self.assertIn("이미 신고", api.answered[1][1])

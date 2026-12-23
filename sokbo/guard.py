@@ -1,6 +1,6 @@
 """가드레일: 제목만 보고 확실히 알 수 있는 것은 AI에게 묻지 않고 규칙으로 정한다.
 
-- different(): 두 제목이 분명히 다른 사건인가 (지역·인물·회차·증시가 다름) → 같은 사건으로 묶지 않는다
+- different(): 두 제목이 분명히 다른 사건인가 (지역·인물·회차·증시·대학이 다름) → 같은 사건으로 묶지 않는다
 - new_fact(): 이미 보낸 사건이라도 꼭 알려야 할 변화인가 (사망자 증가, 복구·해제) → AI가 중복이라 해도 보낸다
 - unsent_close(): 아직 마감을 보내지 않은 증시의 마감 소식인가 → 새 속보로 보낸다
 
@@ -9,6 +9,8 @@
 """
 
 import re
+
+from . import campus
 
 # --- 증시 ---------------------------------------------------------------
 _MARKETS = {
@@ -108,6 +110,8 @@ def different(a: str, b: str) -> str:
         return "증시가 다름"
     if _different_region(a, b):
         return "지역이 다름"
+    if campus.different(a, b):
+        return "대학이 다름"
     if _different_person(a, b):
         return "인물이 다름"
     return ""
