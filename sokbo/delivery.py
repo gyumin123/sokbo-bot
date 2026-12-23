@@ -3,8 +3,9 @@
 - 방해 금지: room_prefs.json 의 quiet:tg:<채팅> = [시작 시, 끝 시] (예: [23, 7]).
   그 시간에는 [긴급]만 바로 보내고, 나머지는 모아 두었다가 끝나는 시각에 한 통으로 보낸다.
   모아 둔 속보는 sokbo.db(quiet_queue 표)에 두므로 봇이 다시 켜져도 사라지지 않는다.
-- 요약: digest:tg:<채팅> = [시, 시 …] (저장 안 했으면 .env SOKBO_DIGEST_HOURS, 기본 8,20).
-  빈 목록이면 끔. 정한 시각에 지난 12시간 동안 이 채팅에 보낸 속보를 사건별 한 줄로 묶어 보낸다.
+- 요약: digest:tg:<채팅> (저장 안 했으면 .env SOKBO_DIGEST_HOURS, 기본 8,20). 빈 목록이면 끔.
+  정한 시각에 지난 12시간 또는 정한 시간대 동안 이 채팅에 보낸 속보를 사건별 한 줄로 묶어 보낸다.
+  설정 해석과 저장 형식은 summary.py.
 - 재전송: 네트워크 끊김·텔레그램 서버 오류로 못 보낸 속보는 retry_queue 표에 두고 1분, 2분, 4분 … 간격으로
   다시 보낸다. 처음 실패하고 3시간이 지나면 버린다.
 시각은 한국 시간(Asia/Seoul)으로 본다.
@@ -21,12 +22,14 @@ import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
+from .summary import HOURS_BACK
+
 log = logging.getLogger("sokbo.delivery")
 
 KST = ZoneInfo("Asia/Seoul")
 QUIET_KEY = "quiet:"
 DIGEST_KEY = "digest:"
-DIGEST_HOURS_BACK = 12
+DIGEST_HOURS_BACK = HOURS_BACK
 OFF_WORDS = ("끄기", "끔", "꺼", "꺼줘", "해제", "off", "없음", "그만")
 
 SCHEMA = """
@@ -91,25 +94,6 @@ def describe_quiet(hours: list[int] | None) -> str:
 def default_digest_hours() -> list[int]:
     raw = os.environ.get("SOKBO_DIGEST_HOURS", "8,20")
     return sorted({int(n) % 24 for n in re.findall(r"\d{1,2}", raw)})
-
-
-def parse_digest(arg: str) -> list[int] | None:
-    """'8 20' → [8, 20], 끄는 말 → [], 모르면 None."""
-    a = arg.strip().lower()
-    if a in OFF_WORDS:
-        return []
-    nums = re.findall(r"\d{1,2}", a)
-    if not nums or len(nums) > 6 or any(int(n) > 24 for n in nums):
-        return None
-    return sorted({int(n) % 24 for n in nums})
-
-
-def describe_digest(hours: list[int]) -> str:
-    if not hours:
-        return "아침·저녁 요약이 꺼져 있어요. 켜려면 /digest 8 20"
-    return (f"요약 시각: {', '.join(f'{h}시' for h in hours)}\n"
-            f"그 시각에 지난 {DIGEST_HOURS_BACK}시간 동안 보낸 속보를 사건별 한 줄로 모아 보내요.\n"
-            "바꾸기: /digest 7 21 · 끄기: /digest 끄기 · 지금 보기: /digest 지금")
 
 
 class Delivery:
@@ -333,20 +317,33 @@ def chunk_lines(text: str, limit: int = 4000) -> list[str]:
     return out
 
 
+def describe_span(start: datetime, end: datetime) -> str:
+    start, end = kst(start), kst(end)
+    return f"{start:%m/%d %H:%M}~" + (f"{end:%H:%M}" if start.date() == end.date() else f"{end:%m/%d %H:%M}")
+
+
 def build_digest(journal, chat_id, now: datetime | None = None, hours: float = DIGEST_HOURS_BACK,
-                 outbox=None, llm=None, on_demand: bool = False) -> str | None:
-    """이 채팅에 지난 hours시간 동안 보낸 속보를 소식 묶음별 한 줄로 (텔레그램 HTML: 제목을 누르면 기사). 없으면 None.
+                 outbox=None, llm=None, on_demand: bool = False,
+                 span: tuple[datetime, datetime] | None = None) -> str | None:
+    """이 채팅에 지난 hours시간(span을 주면 그 [시작, 끝) 시간대) 동안 보낸 속보를 소식 묶음별 한 줄로
+    (텔레그램 HTML: 제목을 누르면 기사). 없으면 None.
     판단 기록이 시작되기 전 구간은 outbox.log로 채운다 (그 부분은 채팅별 분야·제외 설정과 다를 수 있음)."""
     now = kst(now)
-    start = now - timedelta(hours=hours)
+    start, end = span or (now - timedelta(hours=hours), None)
     with journal.lock:
-        rows = journal.db.execute(
-            "SELECT event_id, core, source, published, detail, link FROM decisions"
-            " WHERE chat_id=? AND verdict='sent' AND at >= ? ORDER BY id", (str(chat_id), start.isoformat())).fetchall()
+        found = journal.db.execute(
+            "SELECT event_id, core, source, published, detail, link, at FROM decisions"
+            " WHERE chat_id=? AND verdict='sent' AND at >= ? ORDER BY id",
+            (str(chat_id), (start - timedelta(days=1)).isoformat())).fetchall()
         first = journal.db.execute("SELECT MIN(at) FROM decisions WHERE chat_id != ''").fetchone()[0]
+    # 기록의 at은 서버 시간대로 적혀 있어 글자로 비교하면 어긋나므로, 하루 넉넉히 읽고 시각으로 다시 거른다
+    rows = [r[:6] for r in found
+            if (at := datetime.fromisoformat(r[6])) >= start and (end is None or at < end)]
     old = []
     if outbox:
         began = datetime.fromisoformat(first) if first else now
+        if end is not None:
+            began = min(began, end)
         if began > start:
             old = outbox_rows(outbox, start, began)
     rows = old + list(rows)
@@ -377,6 +374,9 @@ def build_digest(journal, chat_id, now: datetime | None = None, hours: float = D
         name = "지금까지 속보 요약"
     else:
         name = ("새벽" if now.hour < 4 else "아침" if now.hour < 12 else "낮" if now.hour < 17 else "저녁") + " 속보 요약"
-    head = f"🗞 <b>{name}</b> ({now:%m/%d %H:%M} 기준 지난 {hours:g}시간, 소식 {len(lines)}개 · 속보 {len(rows)}건)"
+    period = f"{now:%m/%d %H:%M} 기준 지난 {hours:g}시간"
+    if span:
+        name, period = "속보 요약", describe_span(*span)
+    head = f"🗞 <b>{name}</b> ({period}, 소식 {len(lines)}개 · 속보 {len(rows)}건)"
     tail = ["", "(업데이트 전 발송분은 공통 발송 기록으로 채워 이 채팅 설정과 다를 수 있어요)"] if old else []
     return "\n".join([head, ""] + lines + tail)
