@@ -40,6 +40,19 @@ def containment(a: str, b: str) -> float:
     return len(ga & gb) / min(len(ga), len(gb))
 
 
+# 어느 속보에나 흔해서, 이것만 겹쳐서는 같은 소식이라고 볼 수 없는 말
+_COMMON = re.compile(r"대통령|정부|국회|경찰|검찰|법원|발표|개장|마감|상승|하락|급등|급락|출발|돌파|오늘|내일|올해|내년")
+
+
+def comparable(a: str, b: str) -> bool:
+    """'같은 소식' 신고의 짝이 될 만큼 두 제목이 겹치는지. 상관없는 속보가 AI 예시가 되는 것을 막는다."""
+    if guard.different(a, b):
+        return False
+    ga, gb = (bigrams(_COMMON.sub(" ", t)) for t in (a, b))
+    shared = {g for g in ga & gb if len(g) == 2 and not re.fullmatch(r"[\d.%]+", g)}  # 숫자만 겹친 것은 세지 않는다
+    return len(shared) >= 2 and len(shared) / min(len(ga), len(gb)) >= 0.25
+
+
 @dataclass
 class Event:
     id: int

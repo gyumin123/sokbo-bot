@@ -26,7 +26,7 @@ from . import delivery as dl
 from . import summary as sm
 from .mute import WATCH_KEY, WATCH_PROMPT, MuteFilter, MuteList, parse_intent, parse_keywords
 from .mute import describe as describe_mutes
-from .events import similarity
+from .events import comparable, similarity
 from .env import replace_chat_id
 from .journal import AI_REASONS, REASONS
 from .pipeline import Message
@@ -754,7 +754,7 @@ class Responder:
     def report_duplicate(self, chat_id, user: dict, event_id: int, message_text: str) -> str:
         if self.journal is None:
             return "신고 기록이 꺼져 있어요."
-        first = (message_text or "").split("\n", 1)[0].strip()
+        first = (message_text or "").split("\n", 1)[0].strip().removeprefix("⭐").strip()  # ⭐: 관심 키워드 표시
         m = re.match(r"^\[([^\]]+)\]\s*(.*)$", first)
         label, core = (m.group(1), m.group(2)) if m else ("", first)
         if label == "후속":
@@ -762,13 +762,20 @@ class Responder:
             compared = cores[:cores.index(core)] if core in cores else [c for c in cores if c != core]
             reason = "followup"
         else:
-            sent = self.journal.recent_sent(chat_id, exclude_event=event_id)
-            compared = sorted(sent, key=lambda t: similarity(t, core), reverse=True)[:1]
+            # 신고를 늦게 눌러도 그 속보를 받기 전 6시간에서 찾고, 비슷한 것이 없으면 짝을 비워 둔다
+            sent = self.journal.recent_sent(chat_id, before=self.journal.sent_at(chat_id, event_id, core),
+                                            exclude_event=event_id)
+            compared = sorted((t for t in sent if comparable(t, core)), key=lambda t: similarity(t, core),
+                              reverse=True)[:1]
             reason = "correction" if label == "정정" else "breaking"
         ok = self.journal.add_feedback(chat_id=chat_id, user_id=user.get("id", ""), kind="duplicate",
                                        user_name=user.get("first_name", "") or user.get("username", ""),
                                        reason=reason, core=core, compared=compared)
-        return "중복으로 신고했어요. 비슷한 소식은 AI가 참고해 거를게요." if ok else "이미 신고한 속보예요."
+        if not ok:
+            return "이미 신고한 속보예요."
+        if not compared:
+            return "중복으로 신고했어요. 어떤 속보와 겹치는지는 찾지 못해 기록만 해 둘게요."
+        return "중복으로 신고했어요. 비슷한 소식은 AI가 참고해 거를게요."
 
     def report_missed(self, chat_id, user: dict, decision_id: int) -> str:
         if self.journal is None:
@@ -800,7 +807,8 @@ class Responder:
             kind = "중복" if f["kind"] == "duplicate" else "놓침"
             why = f" ({REASONS.get(f['reason'], '')})" if f["kind"] == "missed" and f["reason"] in REASONS else ""
             lines.append(f"• {f['at'].astimezone(dl.KST):%m/%d %H:%M} {kind}{why}: {f['core']}")
-            if f["compared"]:
+            if f["compared"] and (f["kind"] == "missed" or f["reason"] == "followup"
+                                  or comparable(f["core"], f["compared"][0])):
                 lines.append(f"   비교한 속보: {f['compared'][0]}")
         lines.append("\n신고는 서버의 sokbo.db(feedback 표)에 쌓이고, 최근 신고는 AI가 같은 소식·새 사실을 "
                      "판단할 때 예시로 함께 봐요.")
