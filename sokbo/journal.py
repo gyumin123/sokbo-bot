@@ -15,6 +15,8 @@ import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
+from .events import comparable
+
 log = logging.getLogger("sokbo.journal")
 
 SCHEMA = """
@@ -188,6 +190,14 @@ class Journal:
                  exclude_event or -1)).fetchall()
         return [r[0] for r in rows if r[0]]
 
+    def sent_at(self, chat_id, event_id: int, core: str) -> datetime | None:
+        """이 채팅에 그 속보를 보낸 시각. 기록이 없으면 None."""
+        with self.lock:
+            r = self.db.execute(
+                "SELECT at FROM decisions WHERE chat_id=? AND verdict='sent' AND event_id=? AND core=?"
+                " ORDER BY id LIMIT 1", (str(chat_id), event_id, core)).fetchone()
+        return _dt(r[0]) if r else None
+
     def move_chat(self, old: str, new: str) -> None:
         """그룹 ID가 바뀌었을 때 발송 기록과 신고를 새 ID로 옮긴다."""
         with self.lock:
@@ -257,6 +267,7 @@ class Journal:
         """AI 지시문에 넣을 최근 신고 사례.
 
         purpose="already_sent": 같은 소식인지 (중복 신고 → 같은 소식, '같은 소식'으로 거른 것의 놓침 신고 → 다른 소식)
+            중복 신고의 짝은 제목이 겹칠 때만 쓴다 (comparable). 엉뚱한 짝은 AI 기준을 흐린다.
         purpose="new_info": 후속에 새 사실이 있는지 (후속 중복 신고 → 새 사실 없음, '새 사실 없음' 놓침 신고 → 있음)
         """
         since = (datetime.now().astimezone() - timedelta(days=days)).isoformat()
@@ -271,6 +282,8 @@ class Journal:
                 continue
             if purpose == "already_sent":
                 if kind == "duplicate" and reason != "followup":
+                    if not comparable(core, prev[0]):  # 상관없는 속보와 짝지어 저장된 예전 신고
+                        continue
                     out.append(f"'{core}' 는 이미 보낸 '{prev[0]}' 와 같은 소식이었다 (번호를 답했어야 함)")
                 elif kind == "missed" and reason == "duplicate":
                     out.append(f"'{core}' 는 이미 보낸 '{prev[0]}' 와 다른 소식이었다 (0을 답했어야 함)")

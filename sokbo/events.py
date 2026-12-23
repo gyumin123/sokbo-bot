@@ -7,7 +7,7 @@ import sqlite3
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
-from . import guard
+from . import campus, guard
 
 log = logging.getLogger("sokbo.events")
 
@@ -38,6 +38,20 @@ def containment(a: str, b: str) -> float:
     if not ga or not gb:
         return 0.0
     return len(ga & gb) / min(len(ga), len(gb))
+
+
+# 어느 속보에나 흔해서, 이것만 겹쳐서는 같은 소식이라고 볼 수 없는 말
+_COMMON = re.compile(r"대통령|정부|국회|경찰|검찰|법원|발표|개장|마감|상승|하락|급등|급락|출발|돌파|오늘|내일|올해|내년")
+
+
+def comparable(a: str, b: str) -> bool:
+    """'같은 소식' 신고의 짝이 될 만큼 두 제목이 겹치는지. 상관없는 속보가 AI 예시가 되는 것을 막는다."""
+    ka, kb = campus.keys(a), campus.keys(b)
+    if guard.different(a, b) or (ka and kb and not ka & kb):  # 같은 대학이라도 개의와 가결은 다른 소식
+        return False
+    ga, gb = (bigrams(_COMMON.sub(" ", t)) for t in (a, b))
+    shared = {g for g in ga & gb if len(g) == 2 and not re.fullmatch(r"[\d.%]+", g)}  # 숫자만 겹친 것은 세지 않는다
+    return len(shared) >= 2 and len(shared) / min(len(ga), len(gb)) >= 0.25
 
 
 @dataclass
@@ -98,8 +112,8 @@ class EventStore:
                      sent_cores=json.loads(r[6]), updated_at=datetime.fromisoformat(r[7]),
                      category=r[8] or "")
 
-    def recent(self, now: datetime) -> list[Event]:
-        cutoff = (now - self.window).isoformat()
+    def recent(self, now: datetime, window: timedelta | None = None) -> list[Event]:
+        cutoff = (now - (window or self.window)).isoformat()
         rows = self.db.execute("SELECT * FROM events WHERE updated_at >= ?", (cutoff,)).fetchall()
         return [self._row(r) for r in rows]
 
@@ -111,9 +125,20 @@ class EventStore:
         if not followup and guard.unsent_close(core, [c for ev in events for c in ev.sent_cores]):
             log.info("가드레일: 새 마감 소식이라 보냄: %s", core)
             return None, 0.0
+        # 학생총회 소식은 대학·단계마다 한 번씩만 보낸다 (campus.py)
+        keys = campus.keys(core)
+        told = self.recent(now, timedelta(hours=24)) if keys else []  # 밤새 이어지고 다음 날 다시 정리해 나온다
+        if keys and not campus.unsent(core, [c for ev in told for c in ev.sent_cores]):
+            univs = {u for u, _ in keys}
+            same = [ev for ev in told if any(keys & campus.keys(c) for c in ev.sent_cores)] or \
+                [ev for ev in told if any(univs & {u for u, _ in campus.keys(c)} for c in ev.sent_cores)]
+            return max(same, key=lambda ev: ev.best_match(core)), 1.0
+        if keys and not followup:
+            log.info("가드레일: 이 대학의 새 소식이라 보냄: %s", core)
+            return None, 0.0
         scored = []
         for ev in events:
-            # 지역·인물·회차·증시가 분명히 다르면 같은 사건으로 묶지 않는다
+            # 지역·인물·회차·증시·대학이 분명히 다르면 같은 사건으로 묶지 않는다
             if all(guard.different(core, c) for c in ev.sent_cores):
                 continue
             s = ev.best_match(core)
