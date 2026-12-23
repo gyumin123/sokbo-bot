@@ -71,7 +71,11 @@
     ],
     "same_event_threshold": 0.3,
     "new_content_threshold": 0.8,
-    "event_window_hours": 6
+    "event_window_hours": 6,
+    "market_morning_hours": [
+      5,
+      12
+    ]
   },
   "interval_seconds": 60,
   "senders": [

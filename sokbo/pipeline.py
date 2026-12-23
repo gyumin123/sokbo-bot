@@ -3,7 +3,8 @@
 판단 순서
 1. 말머리 분류: 제외·말머리 없음 → 버림. 조건부 → 설정에서 허용한 말머리만 통과.
 2. 발행 시각이 max_age_hours(기본 3시간)보다 오래되면 버림. 시각이 없으면 수집 시각으로 본다.
-3. 같은 사건 찾기
+3. 환율·주식 시황(market_morning_hours를 정했을 때): 항목마다 오전의 첫 기사만 보내고 그날은 더 보내지 않음 (market.py)
+4. 같은 사건 찾기
    - 처음 보는 사건: [속보] 새 메시지 (같은 주기에 들어온 다른 언론사는 "외 N곳"으로 합침)
    - 이미 보낸 사건 + 정정 말머리: [정정] 메시지
    - 이미 보낸 사건 + 후속 말머리(2보·종합·상보 등) + 새 내용: [후속] 메시지
@@ -19,6 +20,7 @@ from datetime import datetime, timedelta
 from . import guard
 from .classify import CONDITIONAL, CORRECTION, EXCLUDE, FOLLOWUP, SEND, classify
 from .events import EventStore, containment, similarity
+from .market import MarketDaily, items as market_items
 from .models import Article
 
 log = logging.getLogger("sokbo.pipeline")
@@ -31,6 +33,8 @@ DEFAULT_RULES = {
     "new_content_threshold": 0.8,  # 이미 보낸 내용과 이 이상 비슷하면 새 내용이 없다고 본다
     "covered_threshold": 0.9,      # 새 숫자가 없고 글자의 이 비율 이상이 이미 보낸 제목들에 있으면 새 내용이 없다고 본다
     "event_window_hours": 6,
+    # [시작 시, 끝 시]: 환율·주식 시황은 이 사이(한국 시간)에 항목마다 하루 한 번만. None이면 제한 없음
+    "market_morning_hours": None,
 }
 
 
@@ -74,6 +78,8 @@ class Pipeline:
         self.events = events
         self.events.threshold = self.rules["same_event_threshold"]
         self.events.window = timedelta(hours=self.rules["event_window_hours"])
+        hours = self.rules["market_morning_hours"]
+        self.market = MarketDaily(events.db, hours) if hours else None
 
     def accept(self, a: Article, now: datetime):
         c, published, reason, _ = self.check(a, now)
@@ -122,6 +128,45 @@ class Pipeline:
             return answer
         return new_number or ev.coverage(core) < self.rules["covered_threshold"]
 
+    def _start_event(self, a: Article, c, published, now: datetime, pending: dict[int, Message]) -> Message:
+        """처음 보내는 사건: 기록하고 [속보] 메시지를 만든다."""
+        cat = self.categorize(c.core) if self.categorize else ""
+        ev = self.events.create(c.core, a.source, a.link, published, now, category=cat)
+        if "긴급" in "".join(c.tags):
+            self._urgent_sent.add(ev.id)
+        msg = Message("breaking", _label(c.tags, c.category), c.core, a.source, 0, published, a.link,
+                      event_id=ev.id, category=cat)
+        pending[ev.id] = msg
+        self._note(a, published, "sent", "sent", msg.label, c.core, ev.id, now)
+        return msg
+
+    def _market(self, a: Article, c, published, found: set[str], now: datetime,
+                pending: dict[int, Message]) -> Message | None:
+        """환율·주식 시황: 아직 안 보낸 항목이 있는 오전 기사만 보낸다."""
+        sent = self.market.sent_today(now)
+        if found - set(sent):
+            if c.category == FOLLOWUP:
+                self._note(a, published, "skip", "followup_unsent", core=c.core, now=now)
+                return None
+            if not self.market.is_morning(published, now):
+                self._note(a, published, "skip", "market_hours", "·".join(sorted(found)), c.core, now=now)
+                return None
+            msg = self._start_event(a, c, published, now, pending)
+            self.market.mark(found, c.core, msg.event_id, now)
+            return msg
+        for core, event_id in {sent[i] for i in found}:  # 같은 주기에 온 다른 언론사의 같은 소식은 "외 N곳"
+            if event_id in pending and similarity(c.core, core) >= self.rules["same_event_threshold"]:
+                ev = next(e for e in self.events.recent(now) if e.id == event_id)
+                if a.source not in ev.sources:
+                    ev.sources.append(a.source)
+                    pending[event_id].others = len(ev.sources) - 1
+                    self.events.save(ev, now)
+                self._note(a, published, "skip", "grouped", f"대표: {pending[event_id].source}", c.core, event_id, now)
+                return None
+        first = sent[sorted(found)[0]][0]
+        self._note(a, published, "skip", "market_daily", f"보낸 속보: {first}", c.core, now=now)
+        return None
+
     def process(self, articles: list[Article], now: datetime | None = None) -> list[Message]:
         now = now or datetime.now().astimezone()
         accepted = []
@@ -137,20 +182,20 @@ class Pipeline:
         messages: list[Message] = []
         pending: dict[int, Message] = {}  # 이번 주기에 새로 만든 [속보] (외 N곳 집계용)
         for a, c, published in accepted:
+            found = market_items(c.core) if self.market else set()
+            if found and c.category != CORRECTION:  # 이미 보낸 시황의 정정은 아래에서 평소대로 보낸다
+                msg = self._market(a, c, published, found, now, pending)
+                if msg:
+                    messages.append(msg)
+                continue
             ev, _ = self.events.find(c.core, now, followup=c.is_followup or c.category in (CORRECTION, FOLLOWUP))
+            if ev is not None and found and guard.unsent_close(c.core, ev.sent_cores):
+                ev = None  # 보내지 않은 마감 기사의 정정을 아침에 보낸 시황의 정정으로 보내지 않는다
             if ev is None:
                 if c.category in (CORRECTION, FOLLOWUP):
                     self._note(a, published, "skip", "followup_unsent", core=c.core, now=now)
                     continue  # 보낸 적 없는 사건의 정정·(종합)은 속보로 보내지 않는다
-                cat = self.categorize(c.core) if self.categorize else ""
-                ev = self.events.create(c.core, a.source, a.link, published, now, category=cat)
-                if "긴급" in "".join(c.tags):
-                    self._urgent_sent.add(ev.id)
-                msg = Message("breaking", _label(c.tags, c.category), c.core, a.source, 0, published, a.link,
-                              event_id=ev.id, category=cat)
-                pending[ev.id] = msg
-                messages.append(msg)
-                self._note(a, published, "sent", "sent", msg.label, c.core, ev.id, now)
+                messages.append(self._start_event(a, c, published, now, pending))
                 continue
 
             if a.source not in ev.sources:
