@@ -411,7 +411,7 @@ class TelegramSender:
                 self.delivery.retry_done(r["id"])
                 continue
             try:
-                self._send_one(cid, r["text"], r["markup"])
+                cid = self._send_one(cid, r["text"], r["markup"])
             except Exception as e:
                 if retriable(e):
                     log.warning("재전송 실패 %d번째 (채팅 %s): %s", r["attempts"], cid, e)
